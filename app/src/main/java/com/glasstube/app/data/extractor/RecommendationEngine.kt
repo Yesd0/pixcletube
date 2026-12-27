@@ -95,7 +95,7 @@ private data class CachedCandidatePool(
     val candidates: List<ScoredCandidate>
 )
 
-private data class RawCandidate(
+data class RawCandidate(
     val video: VideoItem,
     val metadata: VideoMetadata,
     val tokens: Set<String>,
