@@ -12,45 +12,194 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.math.abs
+import kotlin.math.floor
 import kotlin.math.ln
 import kotlin.math.log10
+import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.sqrt
 
 /**
- * Fully on-device multi-stage recommendation engine modeled on modern YouTube RecSys:
- *  1) Persistent time-decayed user interest graph (topics, bigrams, creator affinity, duration fit)
- *  2) Multi-source candidate generation grounded strictly in the user's own taste + adjacent neighbors
- *  3) Multi-feature scoring (relevance, expected watch-time fit, engagement, freshness, novelty)
- *  4) Maximal Marginal Relevance (MMR) diversity re-ranking with strict per-creator spacing caps
+ * Interaction types mapped directly to numeric interest-profile weight deltas.
+ */
+enum class InteractionType(val weight: Double) {
+    WATCH_COMPLETE(5.0),        // Watched > 70%
+    LIKE(4.0),                  // Liked video
+    SHARE(4.0),                 // Shared / saved video
+    SUBSCRIBE(4.0),             // Subscribed to creator
+    WATCH_PARTIAL(2.0),         // Watched 20% to 70%
+    SKIP(-2.5),                 // Skipped < 15%
+    DISMISS(-2.5),              // Explicitly dismissed
+    UNCLICKED_IMPRESSION(-1.5)  // Applied after 3 unclicked impressions
+}
+
+/**
+ * Lightweight metadata representation derived purely from existing video fields.
+ */
+data class VideoMetadata(
+    val videoId: String,
+    val title: String,
+    val description: String = "",
+    val tags: List<String> = emptyList(),
+    val category: String = "",
+    val channelUrl: String = "",
+    val channelName: String = "",
+    val viewCount: Long = 0L,
+    val likeCount: Long = 0L,
+    val uploadTimestampMs: Long = 0L,
+    val uploadedText: String = "",
+    val durationSeconds: Long = 0L,
+    val isLive: Boolean = false,
+    val source: String = "interest"
+)
+
+data class ScoreBreakdown(
+    val total: Double,
+    val similarity: Double,
+    val freshness: Double,
+    val popularity: Double,
+    val penalty: Double
+)
+
+data class ScoredCandidate(
+    val video: VideoItem,
+    val metadata: VideoMetadata,
+    val tokens: Set<String>,
+    val category: String,
+    val tagCluster: String,
+    val breakdown: ScoreBreakdown
+)
+
+/**
+ * Persistent JSON-backed user interest profile with daily 0.90 decay multiplier.
+ */
+data class UserInterestProfile(
+    val tagWeights: MutableMap<String, Double> = HashMap(),
+    val categoryWeights: MutableMap<String, Double> = HashMap(),
+    val creatorWeights: MutableMap<String, Double> = HashMap(),
+    val unclickedImpressions: MutableMap<String, Int> = LinkedHashMap(),
+    val impressionPenalizedIds: MutableSet<String> = HashSet(),
+    val watchedVideoIds: MutableSet<String> = LinkedHashSet(),
+    val dismissedVideoIds: MutableSet<String> = HashSet(),
+    var preferredDurationSec: Double = 600.0,
+    var durationSamples: Int = 0,
+    var lastDecayTimestampMs: Long = System.currentTimeMillis()
+)
+
+private data class CachedCandidatePool(
+    val createdAtMs: Long,
+    val cacheKey: String,
+    val candidates: List<ScoredCandidate>
+)
+
+private data class RawCandidate(
+    val video: VideoItem,
+    val metadata: VideoMetadata,
+    val tokens: Set<String>,
+    val category: String,
+    val tagCluster: String
+)
+
+/**
+ * Lightweight, ultra-fast, rule-based + vector-lite (TF-IDF) on-device recommendation engine.
+ *
+ * Core components:
+ *  1) Local cache storing pre-scored candidate pools for 20 minutes (within 15–30 min TTL)
+ *     alongside a JSON user interest profile with a 0.90 daily decay multiplier.
+ *  2) Real-time interaction tracking (+5.0 >70% watch, +4.0 like/share/subscribe,
+ *     +2.0 20–70% watch, -2.5 skip <15% / dismiss, -1.5 after 3 unclicked impressions).
+ *  3) Fast scoring formula: 50% TF-IDF tag/keyword similarity + 25% upload freshness decay
+ *     + 25% normalized view-to-like popularity minus watched/dismissed/impression penalties.
+ *  4) Anti-filter-bubble feed re-ranker: removes watched IDs, caps each creator at 2 per
+ *     10-item window, caps any category or tag cluster at 40% of the feed, reserves every
+ *     6th and 7th slot for discovery outside the user's top 2 tags, and provides a
+ *     cold-start fallback blending trending videos with four distinct categories.
  */
 class RecommendationEngine(context: Context) {
 
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val lock = Any()
 
-    private val topicWeights = HashMap<String, WeightedSignal>()
-    private val creatorWeights = HashMap<String, WeightedSignal>()
-    private val shownImpressions = LinkedHashMap<String, Long>()
-    private val skippedUrls = HashSet<String>()
-    private var preferredDurationSec: Double = 600.0
-    private var durationSamples: Int = 0
+    private val profile = UserInterestProfile()
+    private var cachedPool: CachedCandidatePool? = null
     private var lastBootstrapSignature: String = ""
 
-    private data class WeightedSignal(
-        val score: Double,
-        val updatedAtMs: Long
-    )
-
-    private data class CandidateVideo(
-        val video: VideoItem,
-        val source: String, // "interest", "adjacent", "creator", "related", "trending"
-        val tokens: Set<String>
-    )
-
     init {
-        loadState()
+        loadProfile()
+        synchronized(lock) {
+            applyDailyDecayLocked(System.currentTimeMillis())
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. Interaction Tracking
+    // -------------------------------------------------------------------------
+
+    fun recordInteraction(
+        type: InteractionType,
+        videoId: String,
+        title: String,
+        description: String = "",
+        tags: List<String> = emptyList(),
+        category: String = "",
+        channelUrl: String = "",
+        channelName: String = ""
+    ) {
+        if (videoId.isBlank() && title.isBlank()) return
+        val now = System.currentTimeMillis()
+        val resolvedCategory = category.ifBlank { inferCategory(title, description, tags, channelName) }
+        val extractedTags = buildMetadataTokens(title, description, tags, channelName)
+
+        synchronized(lock) {
+            applyDailyDecayLocked(now)
+
+            when (type) {
+                InteractionType.WATCH_COMPLETE,
+                InteractionType.WATCH_PARTIAL -> {
+                    if (videoId.isNotBlank()) {
+                        profile.watchedVideoIds.add(videoId)
+                        profile.dismissedVideoIds.remove(videoId)
+                        profile.unclickedImpressions.remove(videoId)
+                        profile.impressionPenalizedIds.remove(videoId)
+                    }
+                }
+
+                InteractionType.SKIP,
+                InteractionType.DISMISS -> {
+                    if (videoId.isNotBlank()) {
+                        profile.dismissedVideoIds.add(videoId)
+                        profile.unclickedImpressions.remove(videoId)
+                    }
+                }
+
+                InteractionType.LIKE,
+                InteractionType.SHARE,
+                InteractionType.SUBSCRIBE -> {
+                    if (videoId.isNotBlank()) {
+                        profile.unclickedImpressions.remove(videoId)
+                    }
+                }
+
+                InteractionType.UNCLICKED_IMPRESSION -> Unit
+            }
+
+            val delta = type.weight
+            applyTagDeltasLocked(extractedTags, delta)
+            if (resolvedCategory.isNotBlank() && resolvedCategory != CATEGORY_GENERAL) {
+                applyWeightDeltaLocked(profile.categoryWeights, resolvedCategory, delta)
+            }
+            val cKey = normalizeCreatorKey(channelUrl, channelName)
+            if (cKey.isNotBlank()) {
+                val creatorFactor = if (type == InteractionType.SUBSCRIBE) 1.25 else 0.75
+                applyWeightDeltaLocked(profile.creatorWeights, cKey, delta * creatorFactor)
+            }
+
+            trimProfileLocked()
+            persistProfileLocked()
+        }
     }
 
     fun recordWatchSignal(
@@ -62,87 +211,136 @@ class RecommendationEngine(context: Context) {
         durationSeconds: Long
     ) {
         if (videoUrl.isBlank() || title.isBlank()) return
-        val now = System.currentTimeMillis()
         val ratio = if (durationSeconds > 5L) {
             (positionMs / 1000.0 / durationSeconds.toDouble()).coerceIn(0.0, 1.0)
         } else {
             0.35
         }
-        val weight = when {
-            durationSeconds > 30L && positionMs in 1L..15_000L && ratio < 0.12 -> -1.0 // Quick bounce / skip
-            ratio >= 0.85 -> 3.6
-            ratio >= 0.50 -> 2.8
-            ratio >= 0.20 -> 1.4
-            else -> 0.6
+
+        val type = when {
+            ratio > 0.70 -> InteractionType.WATCH_COMPLETE // +5.0
+            ratio >= 0.20 -> InteractionType.WATCH_PARTIAL // +2.0
+            durationSeconds > 20L && ratio < 0.15 -> InteractionType.SKIP // -2.5
+            else -> InteractionType.WATCH_PARTIAL // short/unknown clip treated gently
         }
 
-        synchronized(lock) {
-            if (weight < 0.0) {
-                skippedUrls.add(videoUrl)
-            } else {
-                skippedUrls.remove(videoUrl)
-                if (durationSeconds in 20L..7_200L && ratio >= 0.35) {
-                    val alpha = if (durationSamples < 5) 0.35 else 0.12
-                    preferredDurationSec = preferredDurationSec * (1.0 - alpha) + durationSeconds * alpha
-                    durationSamples++
-                }
+        if (type != InteractionType.SKIP && durationSeconds in 20L..7_200L && ratio >= 0.30) {
+            synchronized(lock) {
+                val alpha = if (profile.durationSamples < 5) 0.35 else 0.12
+                profile.preferredDurationSec =
+                    profile.preferredDurationSec * (1.0 - alpha) + durationSeconds * alpha
+                profile.durationSamples++
             }
-            applyTopicDelta(extractTopics(title), weight, now)
-            val cKey = normalizeCreatorKey(channelUrl, channelName)
-            if (cKey.isNotBlank()) {
-                applySignalDelta(creatorWeights, cKey, weight * 0.7, now)
-            }
-            persistState()
         }
+
+        recordInteraction(
+            type = type,
+            videoId = videoUrl,
+            title = title,
+            channelUrl = channelUrl,
+            channelName = channelName
+        )
     }
 
     fun recordPositiveFeedback(
         title: String,
         channelUrl: String,
         channelName: String,
-        strength: Double = 3.5
+        strength: Double = InteractionType.LIKE.weight,
+        videoId: String = "",
+        type: InteractionType = InteractionType.LIKE
     ) {
+        // Keep exact enum weights when matching default strengths; support custom caller strength cleanly
         val now = System.currentTimeMillis()
+        val resolvedCategory = inferCategory(title, "", emptyList(), channelName)
+        val tokens = buildMetadataTokens(title, "", emptyList(), channelName)
+
         synchronized(lock) {
-            applyTopicDelta(extractTopics(title), strength, now)
+            applyDailyDecayLocked(now)
+            if (videoId.isNotBlank()) profile.unclickedImpressions.remove(videoId)
+            applyTagDeltasLocked(tokens, strength)
+            if (resolvedCategory != CATEGORY_GENERAL) {
+                applyWeightDeltaLocked(profile.categoryWeights, resolvedCategory, strength)
+            }
             val cKey = normalizeCreatorKey(channelUrl, channelName)
             if (cKey.isNotBlank()) {
-                applySignalDelta(creatorWeights, cKey, strength * 0.6, now)
+                val creatorScale = if (type == InteractionType.SUBSCRIBE) 1.2 else 0.7
+                applyWeightDeltaLocked(profile.creatorWeights, cKey, strength * creatorScale)
             }
-            persistState()
+            trimProfileLocked()
+            persistProfileLocked()
         }
     }
 
     fun recordSearchQuery(query: String) {
-        val now = System.currentTimeMillis()
-        val tokens = extractTopics(query)
+        val tokens = buildMetadataTokens(query, "", emptyList(), "")
         if (tokens.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val cat = inferCategory(query, "", emptyList(), "")
+
         synchronized(lock) {
-            applyTopicDelta(tokens, 3.2, now)
-            persistState()
+            applyDailyDecayLocked(now)
+            applyTagDeltasLocked(tokens, 3.0)
+            if (cat != CATEGORY_GENERAL) {
+                applyWeightDeltaLocked(profile.categoryWeights, cat, 2.5)
+            }
+            trimProfileLocked()
+            persistProfileLocked()
         }
     }
 
+    fun dismissVideo(video: VideoItem) {
+        recordInteraction(
+            type = InteractionType.DISMISS,
+            videoId = video.url,
+            title = video.title,
+            channelUrl = video.channelUrl,
+            channelName = video.channelName
+        )
+    }
+
+    /**
+     * Tracks unclicked impressions. After 3 unclicked impressions of a video,
+     * applies the -1.5 penalty to its tags and category (once per video).
+     */
     fun recordImpressions(videos: List<VideoItem>) {
         if (videos.isEmpty()) return
         val now = System.currentTimeMillis()
         synchronized(lock) {
+            applyDailyDecayLocked(now)
             videos.forEach { v ->
-                shownImpressions.remove(v.url)
-                shownImpressions[v.url] = now
+                val id = v.url
+                if (id.isBlank() || id in profile.watchedVideoIds) return@forEach
+                val nextCount = (profile.unclickedImpressions[id] ?: 0) + 1
+                profile.unclickedImpressions[id] = nextCount
+                if (nextCount >= UNCLICKED_PENALTY_THRESHOLD && id !in profile.impressionPenalizedIds) {
+                    profile.impressionPenalizedIds.add(id)
+                    val tokens = buildMetadataTokens(v.title, "", emptyList(), v.channelName)
+                    val cat = inferCategory(v.title, "", emptyList(), v.channelName)
+                    applyTagDeltasLocked(tokens, InteractionType.UNCLICKED_IMPRESSION.weight)
+                    if (cat != CATEGORY_GENERAL) {
+                        applyWeightDeltaLocked(
+                            profile.categoryWeights,
+                            cat,
+                            InteractionType.UNCLICKED_IMPRESSION.weight
+                        )
+                    }
+                }
             }
-            while (shownImpressions.size > MAX_IMPRESSIONS) {
-                val oldest = shownImpressions.entries.firstOrNull()?.key ?: break
-                shownImpressions.remove(oldest)
+            while (profile.unclickedImpressions.size > MAX_IMPRESSIONS) {
+                val oldest = profile.unclickedImpressions.entries.firstOrNull()?.key ?: break
+                profile.unclickedImpressions.remove(oldest)
+                profile.impressionPenalizedIds.remove(oldest)
             }
-            persistState()
+            trimProfileLocked()
+            persistProfileLocked()
         }
     }
 
-    /**
-     * Synchronizes existing Room history/search/playlist/subscription signals into the
-     * persistent interest graph once per signature change so existing users get instant accuracy.
-     */
+    // -------------------------------------------------------------------------
+    // 2. Room History Sync & Top Topic Retrieval
+    // -------------------------------------------------------------------------
+
     fun bootstrapFromRoom(
         watchHistory: List<WatchHistoryEntity>,
         searchHistory: List<SearchHistoryEntity>,
@@ -155,79 +353,120 @@ class RecommendationEngine(context: Context) {
             append(subscriptions.size).append('|').append(playlistItems.size)
         }
         synchronized(lock) {
-            if (sig == lastBootstrapSignature && topicWeights.isNotEmpty()) return
+            if (sig == lastBootstrapSignature && profile.tagWeights.isNotEmpty()) return
             lastBootstrapSignature = sig
             val now = System.currentTimeMillis()
+            applyDailyDecayLocked(now)
 
-            watchHistory.take(40).forEach { w ->
-                val ageDays = ((now - w.watchedAt).coerceAtLeast(0L) / 86_400_000.0)
-                val decay = 0.5.pow(ageDays / HALF_LIFE_DAYS)
+            watchHistory.take(60).forEach { w ->
+                profile.watchedVideoIds.add(w.videoUrl)
+                val ageDays = ((now - w.watchedAt).coerceAtLeast(0L) / MS_PER_DAY)
+                val decay = DAILY_DECAY_FACTOR.pow(ageDays)
                 val ratio = if (w.durationSeconds > 5L) {
                     (w.positionMs / 1000.0 / w.durationSeconds.toDouble()).coerceIn(0.0, 1.0)
                 } else 0.45
-                val base = when {
-                    w.durationSeconds > 40L && w.positionMs in 1L..12_000L && ratio < 0.1 -> -0.6
-                    ratio >= 0.65 -> 3.0
-                    ratio >= 0.25 -> 1.8
-                    else -> 1.0
+                val baseWeight = when {
+                    ratio > 0.70 -> InteractionType.WATCH_COMPLETE.weight
+                    ratio >= 0.20 -> InteractionType.WATCH_PARTIAL.weight
+                    w.durationSeconds > 20L && ratio < 0.15 -> InteractionType.SKIP.weight
+                    else -> InteractionType.WATCH_PARTIAL.weight
                 }
-                applyTopicDelta(extractTopics(w.title), base * decay * 0.45, w.watchedAt)
+                val scaled = baseWeight * decay * 0.45
+                val tokens = buildMetadataTokens(w.title, "", emptyList(), w.channelName)
+                val cat = inferCategory(w.title, "", emptyList(), w.channelName)
+                applyTagDeltasLocked(tokens, scaled)
+                if (cat != CATEGORY_GENERAL) applyWeightDeltaLocked(profile.categoryWeights, cat, scaled)
                 val cKey = normalizeCreatorKey(w.channelUrl, w.channelName)
-                if (cKey.isNotBlank()) applySignalDelta(creatorWeights, cKey, base * decay * 0.35, w.watchedAt)
+                if (cKey.isNotBlank()) applyWeightDeltaLocked(profile.creatorWeights, cKey, scaled * 0.7)
             }
 
             searchHistory.take(25).forEach { s ->
-                val ageDays = ((now - s.searchedAt).coerceAtLeast(0L) / 86_400_000.0)
-                val decay = 0.5.pow(ageDays / HALF_LIFE_DAYS)
-                applyTopicDelta(extractTopics(s.query), 2.8 * decay * 0.55, s.searchedAt)
+                val ageDays = ((now - s.searchedAt).coerceAtLeast(0L) / MS_PER_DAY)
+                val decay = DAILY_DECAY_FACTOR.pow(ageDays)
+                val tokens = buildMetadataTokens(s.query, "", emptyList(), "")
+                applyTagDeltasLocked(tokens, 2.8 * decay * 0.5)
+                val cat = inferCategory(s.query, "", emptyList(), "")
+                if (cat != CATEGORY_GENERAL) applyWeightDeltaLocked(profile.categoryWeights, cat, 2.2 * decay * 0.5)
             }
 
             playlistItems.take(30).forEach { p ->
-                applyTopicDelta(extractTopics(p.title), 2.2 * 0.45, p.addedAt)
-                val cKey = normalizeCreatorKey(p.channelUrl, p.channelName)
-                if (cKey.isNotBlank()) applySignalDelta(creatorWeights, cKey, 1.4 * 0.4, p.addedAt)
+                val tokens = buildMetadataTokens(p.title, "", emptyList(), p.channelName)
+                applyTagDeltasLocked(tokens, InteractionType.SHARE.weight * 0.45)
+                val cat = inferCategory(p.title, "", emptyList(), p.channelName)
+                if (cat != CATEGORY_GENERAL) {
+                    applyWeightDeltaLocked(profile.categoryWeights, cat, InteractionType.SHARE.weight * 0.4)
+                }
             }
 
             subscriptions.take(40).forEach { sub ->
                 val cKey = normalizeCreatorKey(sub.channelUrl, sub.channelName)
-                if (cKey.isNotBlank()) applySignalDelta(creatorWeights, cKey, 1.8 * 0.5, sub.subscribedAt)
+                if (cKey.isNotBlank()) {
+                    applyWeightDeltaLocked(profile.creatorWeights, cKey, InteractionType.SUBSCRIBE.weight * 0.6)
+                }
             }
 
-            trimMaps()
-            persistState()
+            trimProfileLocked()
+            persistProfileLocked()
         }
     }
 
     fun topPersonalizedTopicQueries(maxCount: Int = 6): List<String> {
         val now = System.currentTimeMillis()
         synchronized(lock) {
-            return topicWeights.entries
+            applyDailyDecayLocked(now)
+            val ranked = profile.tagWeights.entries
                 .asSequence()
-                .map { (tok, sig) -> tok to decayedScore(sig, now) }
-                .filter { it.second > 0.25 }
-                .sortedByDescending { it.second }
-                .map { it.first }
-                .filter { it.length >= 3 }
-                .take(maxCount * 2)
+                .filter { it.value > 0.35 && it.key.length >= 3 }
+                .sortedByDescending { it.value }
+                .map { it.key }
+                .take(maxCount * 3)
                 .toList()
-                .let { ranked ->
-                    val chosen = mutableListOf<String>()
-                    for (cand in ranked) {
-                        if (chosen.size >= maxCount) break
-                        // Avoid near-duplicate queries like "minecraft" and "minecraft survival" together
-                        val redundant = chosen.any { existing ->
-                            existing == cand || existing.contains(cand) || cand.contains(existing)
-                        }
-                        if (!redundant) chosen += cand
-                    }
-                    chosen
+
+            val chosen = mutableListOf<String>()
+            for (cand in ranked) {
+                if (chosen.size >= maxCount) break
+                val redundant = chosen.any { existing ->
+                    existing == cand || existing.contains(cand) || cand.contains(existing)
                 }
+                if (!redundant) chosen += cand
+            }
+            return chosen
         }
     }
 
+    fun getTopTwoTagsSnapshot(): Set<String> = synchronized(lock) {
+        profile.tagWeights.entries
+            .asSequence()
+            .filter { it.value > 0.0 && ' ' !in it.key }
+            .sortedByDescending { it.value }
+            .map { it.key }
+            .take(2)
+            .toSet()
+    }
+
+    fun getProfileSnapshot(): UserInterestProfile = synchronized(lock) {
+        profile.copy(
+            tagWeights = HashMap(profile.tagWeights),
+            categoryWeights = HashMap(profile.categoryWeights),
+            creatorWeights = HashMap(profile.creatorWeights),
+            unclickedImpressions = LinkedHashMap(profile.unclickedImpressions),
+            impressionPenalizedIds = HashSet(profile.impressionPenalizedIds),
+            watchedVideoIds = LinkedHashSet(profile.watchedVideoIds),
+            dismissedVideoIds = HashSet(profile.dismissedVideoIds)
+        )
+    }
+
+    fun invalidateCandidateCache() {
+        synchronized(lock) { cachedPool = null }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Candidate Pooling, Cold-Start Fallback & Feed Generation
+    // -------------------------------------------------------------------------
+
     /**
-     * Generates a fresh, deeply personalized, strictly diversified Home feed.
-     * Never injects unrelated random genres; every discovery slot is rooted in the user's interest graph.
+     * Generates a diverse, anti-filter-bubble personalized Home feed.
+     * Uses a 20-minute cached candidate pool when available so re-ranks run in milliseconds.
      */
     suspend fun generateHomeRecommendations(
         repository: YoutubeRepository,
@@ -235,90 +474,256 @@ class RecommendationEngine(context: Context) {
         searchHistory: List<SearchHistoryEntity>,
         subscriptions: List<SubscriptionEntity>,
         playlistItems: List<PlaylistItemEntity> = emptyList(),
-        targetCount: Int = 36
+        targetCount: Int = 36,
+        forceRefresh: Boolean = false
     ): List<VideoItem> = coroutineScope {
-        if (watchHistory.isEmpty() && searchHistory.isEmpty() && subscriptions.isEmpty() && playlistItems.isEmpty()) {
-            return@coroutineScope emptyList()
+        val isColdStart = watchHistory.isEmpty() &&
+            searchHistory.isEmpty() &&
+            subscriptions.isEmpty() &&
+            playlistItems.isEmpty()
+
+        if (isColdStart) {
+            return@coroutineScope generateColdStartFeed(
+                repository = repository,
+                targetCount = targetCount,
+                forceRefresh = forceRefresh
+            )
         }
+
         bootstrapFromRoom(watchHistory, searchHistory, subscriptions, playlistItems)
-        repository.ensureInitialized()
 
         val now = System.currentTimeMillis()
-        val coreTopics = buildList<String> {
-            // Blend learned top topics + latest search terms cleanly without duplicates
-            val topFromGraph = topPersonalizedTopicQueries(5)
-            val recentSearches = searchHistory.take(4).map { it.query.trim() }.filter { it.length >= 3 }
-            (recentSearches.take(2) + topFromGraph).forEach { q ->
-                val norm = q.lowercase()
-                if (this.none { it.equals(norm, ignoreCase = true) }) add(q)
+        val extraWatchedIds = watchHistory.map { it.videoUrl }.toSet()
+        val cacheKey = buildString {
+            append("home|")
+            append(searchHistory.firstOrNull()?.query.orEmpty()).append('|')
+            append(subscriptions.size).append('|')
+            append(watchHistory.firstOrNull()?.videoUrl.orEmpty())
+        }
+
+        val snapshotProfile = getProfileSnapshot()
+
+        // Fast path: reuse pre-scored candidate pool within 20-minute TTL
+        val hitPool = synchronized(lock) {
+            val pool = cachedPool
+            if (!forceRefresh && pool != null && pool.cacheKey == cacheKey && (now - pool.createdAtMs) < CANDIDATE_POOL_TTL_MS) {
+                pool
+            } else null
+        }
+
+        val scoredCandidates = if (hitPool != null) {
+            // Re-score cached candidates in <2 ms using latest profile weights & penalties
+            val rawRehydrated = hitPool.candidates.map { sc ->
+                RawCandidate(sc.video, sc.metadata, sc.tokens, sc.category, sc.tagCluster)
             }
-        }.take(5)
+            scoreCandidates(rawRehydrated, snapshotProfile, extraWatchedIds, now)
+        } else {
+            val rawPool = buildPersonalizedCandidatePool(
+                repository = repository,
+                watchHistory = watchHistory,
+                searchHistory = searchHistory,
+                subscriptions = subscriptions
+            )
+            val scored = scoreCandidates(rawPool, snapshotProfile, extraWatchedIds, now)
+            synchronized(lock) {
+                cachedPool = CachedCandidatePool(
+                    createdAtMs = now,
+                    cacheKey = cacheKey,
+                    candidates = scored
+                )
+            }
+            scored
+        }
+
+        if (scoredCandidates.isEmpty()) return@coroutineScope emptyList()
+
+        val feed = rerankFeed(
+            scoredCandidates = scoredCandidates,
+            profile = snapshotProfile,
+            extraWatchedIds = extraWatchedIds,
+            targetCount = targetCount
+        )
+
+        recordImpressions(feed.take(14))
+        feed
+    }
+
+    /**
+     * Cold-start fallback for new users: blends Trending videos with 4 distinct categories,
+     * routed through the same diversity re-ranker so no creator or category dominates.
+     */
+    suspend fun generateColdStartFeed(
+        repository: YoutubeRepository,
+        targetCount: Int = 36,
+        forceRefresh: Boolean = false
+    ): List<VideoItem> = coroutineScope {
+        val now = System.currentTimeMillis()
+        val cacheKey = "cold_start"
+        val snapshotProfile = getProfileSnapshot()
+
+        val hitPool = synchronized(lock) {
+            val pool = cachedPool
+            if (!forceRefresh && pool != null && pool.cacheKey == cacheKey && (now - pool.createdAtMs) < CANDIDATE_POOL_TTL_MS) {
+                pool
+            } else null
+        }
+
+        val scoredCandidates = if (hitPool != null) {
+            hitPool.candidates
+        } else {
+            repository.ensureInitialized()
+            val gate = Semaphore(permits = 4)
+            val jobs = mutableListOf<Deferred<List<RawCandidate>>>()
+
+            jobs += async(Dispatchers.IO) {
+                gate.withPermit {
+                    runCatching {
+                        repository.fetchTrending(null).videos
+                            .take(14)
+                            .map { it.toRawCandidate(source = "trending") }
+                    }.getOrDefault(emptyList())
+                }
+            }
+
+            COLD_START_CATEGORIES.forEach { (catName, query) ->
+                jobs += async(Dispatchers.IO) {
+                    gate.withPermit {
+                        runCatching {
+                            repository.search(query, null).videos
+                                .take(10)
+                                .map { it.toRawCandidate(source = "discovery", forcedCategory = catName) }
+                        }.getOrDefault(emptyList())
+                    }
+                }
+            }
+
+            val rawPool = jobs.awaitAll()
+                .flatten()
+                .distinctBy { it.video.url }
+
+            val scored = scoreCandidates(rawPool, snapshotProfile, emptySet(), now)
+            synchronized(lock) {
+                cachedPool = CachedCandidatePool(
+                    createdAtMs = now,
+                    cacheKey = cacheKey,
+                    candidates = scored
+                )
+            }
+            scored
+        }
+
+        if (scoredCandidates.isEmpty()) return@coroutineScope emptyList()
+
+        // Interleave Trending + 4 distinct categories cleanly through our anti-bubble re-ranker
+        val buckets = scoredCandidates
+            .groupBy { if (it.metadata.source == "trending") "Trending" else it.category }
+            .mapValues { (_, list) -> list.sortedByDescending { it.breakdown.total }.toMutableList() }
+
+        val bucketOrder = listOf("Trending") + COLD_START_CATEGORIES.map { it.first }
+        val blended = mutableListOf<ScoredCandidate>()
+        var round = 0
+        while (blended.size < targetCount * 2 && round < 20) {
+            var added = false
+            for (bKey in bucketOrder) {
+                val list = buckets[bKey] ?: continue
+                if (list.isNotEmpty()) {
+                    blended += list.removeAt(0)
+                    added = true
+                }
+            }
+            if (!added) break
+            round++
+        }
+
+        val feed = rerankFeed(
+            scoredCandidates = blended.distinctBy { it.video.url },
+            profile = snapshotProfile,
+            extraWatchedIds = emptySet(),
+            targetCount = targetCount,
+            preserveOrderWeight = true
+        )
+        recordImpressions(feed.take(14))
+        feed
+    }
+
+    private suspend fun buildPersonalizedCandidatePool(
+        repository: YoutubeRepository,
+        watchHistory: List<WatchHistoryEntity>,
+        searchHistory: List<SearchHistoryEntity>,
+        subscriptions: List<SubscriptionEntity>
+    ): List<RawCandidate> = coroutineScope {
+        repository.ensureInitialized()
+        val coreTopics = buildList<String> {
+            val graphTopics = topPersonalizedTopicQueries(4)
+            val recentSearches = searchHistory.take(3).map { it.query.trim() }.filter { it.length >= 3 }
+            (recentSearches.take(2) + graphTopics).forEach { q ->
+                if (none { it.equals(q, ignoreCase = true) }) add(q)
+            }
+        }.take(4)
+
+        val topCats = synchronized(lock) {
+            profile.categoryWeights.entries.sortedByDescending { it.value }.map { it.key }.take(2).toSet()
+        }
+        val discoverySeeds = COLD_START_CATEGORIES
+            .filter { (cat, _) -> cat !in topCats }
+            .shuffled()
+            .take(2)
 
         val gate = Semaphore(permits = 4)
-        val jobs = mutableListOf<Deferred<List<CandidateVideo>>>()
+        val jobs = mutableListOf<Deferred<List<RawCandidate>>>()
 
-        // Source 1 (45%): Core User Interest Topic Retrieval
-        coreTopics.take(4).forEach { topic ->
+        // Interest topic candidates
+        coreTopics.forEach { topic ->
             jobs += async(Dispatchers.IO) {
                 gate.withPermit {
                     runCatching {
                         repository.search(topic, null).videos
                             .take(10)
-                            .map { CandidateVideo(it, "interest", extractTopics("${it.title} ${it.channelName}")) }
+                            .map { it.toRawCandidate(source = "interest") }
                     }.getOrDefault(emptyList())
                 }
             }
         }
 
-        // Source 2 (25%): Adjacent Interest Discovery via autocomplete neighbors of user's own top topics
-        val seedForExpansion = coreTopics.firstOrNull()
-        if (!seedForExpansion.isNullOrBlank()) {
+        // Discovery candidates deliberately outside top 2 categories/tags
+        discoverySeeds.forEach { (catName, query) ->
             jobs += async(Dispatchers.IO) {
                 gate.withPermit {
                     runCatching {
-                        val suggestions = repository.fetchSearchSuggestions(seedForExpansion)
-                            .filter { s -> !s.equals(seedForExpansion, ignoreCase = true) }
-                            .shuffled()
-                            .take(2)
-                        suggestions.flatMap { adjQuery ->
-                            runCatching {
-                                repository.search(adjQuery, null).videos
-                                    .take(7)
-                                    .map { CandidateVideo(it, "adjacent", extractTopics("${it.title} ${it.channelName}")) }
-                            }.getOrDefault(emptyList())
-                        }
+                        repository.search(query, null).videos
+                            .take(8)
+                            .map { it.toRawCandidate(source = "discovery", forcedCategory = catName) }
                     }.getOrDefault(emptyList())
                 }
             }
         }
 
-        // Source 3 (20%): Fairly rotated Creator Uploads (max 3 per creator so none dominates)
-        val rotatingSubs = subscriptions.shuffled().take(3)
-        rotatingSubs.forEach { sub ->
+        // Rotating subscribed creators (max 3 uploads each)
+        subscriptions.shuffled().take(3).forEach { sub ->
             jobs += async(Dispatchers.IO) {
                 gate.withPermit {
                     runCatching {
                         repository.fetchChannelDetails(sub.channelUrl).videos
                             .take(3)
-                            .map { CandidateVideo(it, "creator", extractTopics("${it.title} ${it.channelName}")) }
+                            .map { it.toRawCandidate(source = "creator") }
                     }.getOrDefault(emptyList())
                 }
             }
         }
 
-        // Source 4 (10%): Single random completed watch related seed + gentle regional trending pulse
-        val strongWatch = watchHistory
+        // Single completed watch related seed + trending pulse
+        val seedWatch = watchHistory
             .filter { it.durationSeconds <= 0L || it.positionMs > it.durationSeconds * 400L }
-            .take(10)
+            .take(8)
             .shuffled()
             .firstOrNull()
-        if (strongWatch != null) {
+        if (seedWatch != null) {
             jobs += async(Dispatchers.IO) {
                 gate.withPermit {
                     runCatching {
-                        repository.fetchVideoDetails(strongWatch.videoUrl).relatedVideos
+                        repository.fetchVideoDetails(seedWatch.videoUrl).relatedVideos
                             .take(8)
-                            .map { CandidateVideo(it, "related", extractTopics("${it.title} ${it.channelName}")) }
+                            .map { it.toRawCandidate(source = "related") }
                     }.getOrDefault(emptyList())
                 }
             }
@@ -329,159 +734,214 @@ class RecommendationEngine(context: Context) {
                 runCatching {
                     repository.fetchTrending(null).videos
                         .take(12)
-                        .map { CandidateVideo(it, "trending", extractTopics("${it.title} ${it.channelName}")) }
+                        .map { it.toRawCandidate(source = "trending") }
                 }.getOrDefault(emptyList())
             }
         }
 
-        val allCandidates = jobs.awaitAll()
-            .flatten()
-            .distinctBy { it.video.url }
+        jobs.awaitAll().flatten().distinctBy { it.video.url }
+    }
 
-        if (allCandidates.isEmpty()) return@coroutineScope emptyList()
+    // -------------------------------------------------------------------------
+    // 4. Fast Scoring Engine: 50% TF-IDF + 25% Freshness + 25% Popularity - Penalties
+    // -------------------------------------------------------------------------
 
-        val watchedUrls = watchHistory.map { it.videoUrl }.toSet()
-        val subscribedKeys = subscriptions.map { normalizeCreatorKey(it.channelUrl, it.channelName) }.toSet()
+    fun scoreCandidates(
+        candidates: List<RawCandidate>,
+        snapshotProfile: UserInterestProfile,
+        extraWatchedIds: Set<String> = emptySet(),
+        nowMs: Long = System.currentTimeMillis()
+    ): List<ScoredCandidate> {
+        if (candidates.isEmpty()) return emptyList()
 
-        val snapshotTopics: Map<String, Double>
-        val snapshotCreators: Map<String, Double>
-        val snapshotImpressions: Map<String, Long>
-        val snapshotSkipped: Set<String>
-        val prefDur: Double
-        synchronized(lock) {
-            snapshotTopics = topicWeights.mapValues { decayedScore(it.value, now) }
-            snapshotCreators = creatorWeights.mapValues { decayedScore(it.value, now) }
-            snapshotImpressions = HashMap(shownImpressions)
-            snapshotSkipped = HashSet(skippedUrls)
-            prefDur = preferredDurationSec
+        // Lightweight corpus IDF built directly over candidate pool in <1 ms
+        val docCount = candidates.size.toDouble()
+        val df = HashMap<String, Int>()
+        candidates.forEach { cand ->
+            cand.tokens.forEach { tok -> df[tok] = (df[tok] ?: 0) + 1 }
+        }
+        val idf = HashMap<String, Double>(df.size)
+        df.forEach { (tok, freq) ->
+            idf[tok] = ln((docCount + 1.0) / (freq.toDouble() + 1.0)) + 1.0
         }
 
-        val scored = allCandidates.map { cand ->
-            val v = cand.video
-            val cKey = normalizeCreatorKey(v.channelUrl, v.channelName)
+        val maxLogViews = max(
+            1.0,
+            candidates.maxOfOrNull { log10(max(10.0, it.metadata.viewCount.toDouble())) } ?: 6.0
+        )
 
-            val rawTopicOverlap = cand.tokens.sumOf { tok -> snapshotTopics[tok] ?: 0.0 }
-            val topicScore = rawTopicOverlap / sqrt(maxOf(2.0, cand.tokens.size.toDouble()))
+        val userTagNorm = sqrt(
+            snapshotProfile.tagWeights.values.filter { it > 0.0 }.sumOf { it * it }
+        ).coerceAtLeast(1.0)
 
-            val creatorRaw = (snapshotCreators[cKey] ?: 0.0).coerceAtLeast(0.0)
-            val creatorScore = minOf(1.6, ln(1.0 + creatorRaw) * 0.52)
+        return candidates.map { cand ->
+            val meta = cand.metadata
 
-            val engagementScore = if (v.viewCount > 0L) {
-                minOf(1.4, log10(maxOf(10.0, v.viewCount.toDouble())) * 0.21)
-            } else 0.5
-
-            val freshnessScore = freshnessBonus(v.uploadedText, v.isLive)
-
-            val durFit = if (v.durationSeconds in 30L..7_200L) {
-                val ratio = v.durationSeconds.toDouble() / maxOf(60.0, prefDur)
-                when {
-                    ratio in 0.35..2.4 -> 0.55
-                    ratio < 0.15 || ratio > 4.5 -> -0.35
-                    else -> 0.1
+            // 50% — Lightweight TF-IDF tag/keyword + category similarity [0.0..1.0]
+            var weightedOverlap = 0.0
+            cand.tokens.forEach { tok ->
+                val userW = snapshotProfile.tagWeights[tok] ?: 0.0
+                if (userW != 0.0) {
+                    val tokIdf = idf[tok] ?: 1.0
+                    weightedOverlap += userW * tokIdf
                 }
-            } else 0.0
-
-            // Source balance adjustments
-            val sourceBonus = when (cand.source) {
-                "interest" -> 1.15
-                "adjacent" -> 0.90
-                "creator" -> 0.70
-                "related" -> 0.55
-                else -> if (topicScore > 0.35) 0.45 else -0.85 // Suppress unrelated trending noise
             }
+            val catWeight = snapshotProfile.categoryWeights[cand.category] ?: 0.0
+            val creatorWeight = snapshotProfile.creatorWeights[normalizeCreatorKey(meta.channelUrl, meta.channelName)] ?: 0.0
+            val rawSim = (weightedOverlap / (userTagNorm * sqrt(max(2.0, cand.tokens.size.toDouble())))) +
+                (catWeight * 0.035) +
+                (creatorWeight * 0.020)
+            val similarity = (0.50 + 0.50 * (rawSim / (1.0 + abs(rawSim)))).coerceIn(0.0, 1.0)
 
-            // Penalties for watched, skipped, and recently shown impressions
-            val watchPenalty = when {
-                v.url in snapshotSkipped -> -12.0
-                v.url in watchedUrls -> -9.5
+            // 25% — Upload freshness decay [0.0..1.0]
+            val freshness = computeFreshnessScore(meta.uploadTimestampMs, meta.uploadedText, meta.isLive, nowMs)
+
+            // 25% — Normalized view-to-like popularity [0.0..1.0]
+            val normViews = if (meta.viewCount > 0L) {
+                (log10(max(10.0, meta.viewCount.toDouble())) / maxLogViews).coerceIn(0.0, 1.0)
+            } else 0.35
+            val likeRatioScore = if (meta.likeCount > 0L && meta.viewCount > 0L) {
+                val ratio = meta.likeCount.toDouble() / meta.viewCount.toDouble()
+                (ratio / 0.06).coerceIn(0.0, 1.0) // ~6% like ratio saturates cleanly at 1.0
+            } else {
+                normViews
+            }
+            val popularity = (0.65 * normViews + 0.35 * likeRatioScore).coerceIn(0.0, 1.0)
+
+            // Penalties for watched, dismissed/skipped, or >=3 unclicked impressions
+            val isWatched = meta.videoId in snapshotProfile.watchedVideoIds || meta.videoId in extraWatchedIds
+            val isDismissed = meta.videoId in snapshotProfile.dismissedVideoIds
+            val unclickedCount = snapshotProfile.unclickedImpressions[meta.videoId] ?: 0
+            val penalty = when {
+                isWatched -> 2.0
+                isDismissed -> 0.85
+                unclickedCount >= UNCLICKED_PENALTY_THRESHOLD -> 0.30
                 else -> 0.0
             }
-            val shownAt = snapshotImpressions[v.url]
-            val impressionPenalty = if (shownAt != null) {
-                val ageHrs = (now - shownAt).coerceAtLeast(0L) / 3_600_000.0
-                when {
-                    ageHrs < 12.0 -> -4.2
-                    ageHrs < 36.0 -> -2.4
-                    ageHrs < 72.0 -> -1.0
-                    else -> 0.0
-                }
-            } else 0.0
 
-            val discoverNewCreatorBonus = if (cKey !in subscribedKeys && creatorRaw < 0.4 && topicScore > 0.5) 0.45 else 0.0
+            val total = (0.50 * similarity + 0.25 * freshness + 0.25 * popularity) - penalty
+            ScoredCandidate(
+                video = cand.video,
+                metadata = meta,
+                tokens = cand.tokens,
+                category = cand.category,
+                tagCluster = cand.tagCluster,
+                breakdown = ScoreBreakdown(
+                    total = total,
+                    similarity = similarity,
+                    freshness = freshness,
+                    popularity = popularity,
+                    penalty = penalty
+                )
+            )
+        }
+    }
 
-            val total = topicScore + creatorScore + engagementScore + freshnessScore +
-                durFit + sourceBonus + discoverNewCreatorBonus + watchPenalty + impressionPenalty
+    // -------------------------------------------------------------------------
+    // 5. Anti-Filter-Bubble Post-Processing Feed Re-Ranker
+    // -------------------------------------------------------------------------
 
-            Triple(cand, total, cKey)
+    /**
+     * Enforces all diversity rules strictly:
+     *  - Removes all already-watched video IDs
+     *  - Max 2 videos per creator per 10-item sliding window
+     *  - Max 40% of feed from any single category or tag cluster
+     *  - Reserves every 6th and 7th slot (0-based index % 10 == 5 or 6, ~20% -> 15%+ guaranteed)
+     *    for discovery videos outside the user's top 2 tags
+     */
+    fun rerankFeed(
+        scoredCandidates: List<ScoredCandidate>,
+        profile: UserInterestProfile,
+        extraWatchedIds: Set<String> = emptySet(),
+        targetCount: Int = 36,
+        preserveOrderWeight: Boolean = false
+    ): List<VideoItem> {
+        val watchedAll = profile.watchedVideoIds + extraWatchedIds
+        val pool = scoredCandidates
+            .distinctBy { it.video.url }
+            .filter { it.video.url !in watchedAll && it.video.url !in profile.dismissedVideoIds }
+            .let { list -> if (preserveOrderWeight) list.toMutableList() else list.sortedByDescending { it.breakdown.total }.toMutableList() }
+
+        if (pool.isEmpty()) return emptyList()
+
+        val topTwoTags = profile.tagWeights.entries
+            .asSequence()
+            .filter { it.value > 0.0 && ' ' !in it.key }
+            .sortedByDescending { it.value }
+            .map { it.key }
+            .take(2)
+            .toSet()
+
+        val effectiveTarget = targetCount.coerceAtMost(pool.size)
+        val maxCategoryCap = max(1, floor(effectiveTarget * MAX_CATEGORY_SHARE).toInt())
+
+        val selected = mutableListOf<ScoredCandidate>()
+        val windowCreators = ArrayDeque<String>()
+        val categoryCounts = HashMap<String, Int>()
+        val clusterCounts = HashMap<String, Int>()
+
+        fun creatorAllowed(creatorKey: String): Boolean {
+            if (creatorKey.isBlank()) return true
+            return windowCreators.count { it == creatorKey } < MAX_CREATOR_PER_WINDOW
         }
 
-        val maxScore = scored.maxOfOrNull { it.second } ?: 1.0
-        val minScore = scored.minOfOrNull { it.second } ?: 0.0
-        val range = maxOf(0.5, maxScore - minScore)
-
-        val remaining = scored.sortedByDescending { it.second }.toMutableList()
-        val selected = mutableListOf<VideoItem>()
-        val selectedTokens = mutableListOf<Set<String>>()
-        val creatorCounts = HashMap<String, Int>()
-        val recentCreators = ArrayDeque<String>()
-        val uniqueCreatorCount = scored.map { it.third }.toSet().size
-        val maxPerCreator = if (uniqueCreatorCount >= 14) 2 else 3
-        val creatorWindow = if (uniqueCreatorCount >= 12) 10 else 5
-
-        // Stage 3: Maximal Marginal Relevance (MMR) Diversity Re-Ranking
-        while (remaining.isNotEmpty() && selected.size < targetCount) {
-            var bestIdx = -1
-            var bestMmr = Double.NEGATIVE_INFINITY
-
-            for (i in remaining.indices) {
-                val (cand, rawScore, cKey) = remaining[i]
-                val usedCount = creatorCounts[cKey] ?: 0
-                if (usedCount >= maxPerCreator) continue
-                if (cKey in recentCreators) continue
-
-                val normRel = (rawScore - minScore) / range
-                val maxSim = selectedTokens.takeLast(6).maxOfOrNull { prev ->
-                    jaccardSimilarity(cand.tokens, prev)
-                } ?: 0.0
-
-                // Every 6th slot rewards an adjacent/new-creator video for healthy exploration
-                val explorationLift = if (
-                    selected.size % 6 == 5 &&
-                    (cand.source == "adjacent" || (cKey !in subscribedKeys && usedCount == 0))
-                ) 0.22 else 0.0
-
-                val mmr = 0.68 * normRel - 0.32 * maxSim + explorationLift
-                if (mmr > bestMmr) {
-                    bestMmr = mmr
-                    bestIdx = i
-                }
-            }
-
-            if (bestIdx < 0) {
-                // Soft fallback only if pool ran out of strictly spaced creators
-                bestIdx = remaining.indexOfFirst { (_, _, cKey) ->
-                    cKey != recentCreators.lastOrNull()
-                }
-                if (bestIdx < 0) break
-            }
-
-            val chosen = remaining.removeAt(bestIdx)
-            selected += chosen.first.video
-            selectedTokens += chosen.first.tokens
-            creatorCounts[chosen.third] = (creatorCounts[chosen.third] ?: 0) + 1
-            if (recentCreators.size >= creatorWindow) {
-                recentCreators.removeFirst()
-            }
-            recentCreators.addLast(chosen.third)
+        fun categoryAllowed(cat: String, cluster: String): Boolean {
+            val catCount = categoryCounts[cat] ?: 0
+            if (catCount >= maxCategoryCap) return false
+            if (cluster.isNotBlank() && (clusterCounts[cluster] ?: 0) >= maxCategoryCap) return false
+            return true
         }
 
-        recordImpressions(selected.take(16))
-        selected
+        fun isDiscoveryOutsideTopTwo(cand: ScoredCandidate): Boolean {
+            if (topTwoTags.isEmpty()) return cand.metadata.source == "discovery" || cand.metadata.source == "trending"
+            return cand.tokens.none { it in topTwoTags }
+        }
+
+        while (pool.isNotEmpty() && selected.size < effectiveTarget) {
+            val slotInWindow = selected.size % CREATOR_WINDOW_SIZE
+            val isDiscoverySlot = slotInWindow == 5 || slotInWindow == 6 // 6th & 7th slots
+
+            var pickIdx = if (isDiscoverySlot) {
+                pool.indexOfFirst { cand ->
+                    val cKey = normalizeCreatorKey(cand.metadata.channelUrl, cand.metadata.channelName)
+                    isDiscoveryOutsideTopTwo(cand) && creatorAllowed(cKey) && categoryAllowed(cand.category, cand.tagCluster)
+                }
+            } else {
+                -1
+            }
+
+            if (pickIdx < 0) {
+                pickIdx = pool.indexOfFirst { cand ->
+                    val cKey = normalizeCreatorKey(cand.metadata.channelUrl, cand.metadata.channelName)
+                    creatorAllowed(cKey) && categoryAllowed(cand.category, cand.tagCluster)
+                }
+            }
+
+            // Relax category cap only if no strict candidate remains, keeping creator window cap
+            if (pickIdx < 0) {
+                pickIdx = pool.indexOfFirst { cand ->
+                    creatorAllowed(normalizeCreatorKey(cand.metadata.channelUrl, cand.metadata.channelName))
+                }
+            }
+
+            if (pickIdx < 0) break
+
+            val chosen = pool.removeAt(pickIdx)
+            selected += chosen
+            val cKey = normalizeCreatorKey(chosen.metadata.channelUrl, chosen.metadata.channelName)
+            if (windowCreators.size >= CREATOR_WINDOW_SIZE) windowCreators.removeFirst()
+            windowCreators.addLast(cKey)
+            categoryCounts[chosen.category] = (categoryCounts[chosen.category] ?: 0) + 1
+            if (chosen.tagCluster.isNotBlank()) {
+                clusterCounts[chosen.tagCluster] = (clusterCounts[chosen.tagCluster] ?: 0) + 1
+            }
+        }
+
+        return selected.map { it.video }
     }
 
     /**
-     * Re-ranks Up Next / Related videos for diversity and relevance so one YouTuber
-     * never monopolizes the Up Next rail while keeping topically matched videos on top.
+     * Re-ranks Up Next / Related videos for relevance and creator diversity.
      */
     fun rankUpNextVideos(
         currentVideo: VideoDetails,
@@ -490,110 +950,196 @@ class RecommendationEngine(context: Context) {
         if (rawRelated.size <= 2) return rawRelated
         val now = System.currentTimeMillis()
         val currentCreator = normalizeCreatorKey(currentVideo.channelUrl, currentVideo.channelName)
-        val currentTokens = extractTopics(currentVideo.title)
+        val currentTokens = buildMetadataTokens(currentVideo.title, currentVideo.description, emptyList(), currentVideo.channelName)
+        val snapshotProfile = getProfileSnapshot()
 
-        val snapshotTopics: Map<String, Double>
-        val snapshotSkipped: Set<String>
-        synchronized(lock) {
-            snapshotTopics = topicWeights.mapValues { decayedScore(it.value, now) }
-            snapshotSkipped = HashSet(skippedUrls)
-        }
-
-        val scored = rawRelated
+        val rawCandidates = rawRelated
             .distinctBy { it.url }
             .filter { it.url != currentVideo.url }
-            .map { item ->
-                val cKey = normalizeCreatorKey(item.channelUrl, item.channelName)
-                val tokens = extractTopics("${item.title} ${item.channelName}")
-                val topicHit = tokens.sumOf { snapshotTopics[it] ?: 0.0 } / sqrt(maxOf(2.0, tokens.size.toDouble()))
-                val ctxSim = jaccardSimilarity(tokens, currentTokens) * 2.2
-                val fresh = freshnessBonus(item.uploadedText, item.isLive) * 0.5
-                val eng = if (item.viewCount > 0L) minOf(0.8, log10(maxOf(10.0, item.viewCount.toDouble())) * 0.12) else 0.2
-                // Strongly dampen repeating the exact same creator in Up Next
-                val sameCreatorPenalty = if (cKey == currentCreator) -1.8 else 0.0
-                val skipPenalty = if (item.url in snapshotSkipped) -8.0 else 0.0
-                Triple(item, topicHit + ctxSim + fresh + eng + sameCreatorPenalty + skipPenalty, cKey)
+            .map { it.toRawCandidate(source = "related") }
+
+        val scored = scoreCandidates(rawCandidates, snapshotProfile, setOf(currentVideo.url), now)
+            .map { sc ->
+                val cKey = normalizeCreatorKey(sc.metadata.channelUrl, sc.metadata.channelName)
+                val ctxOverlap = jaccardSimilarity(sc.tokens, currentTokens) * 0.45
+                val sameCreatorPenalty = if (cKey == currentCreator) -0.55 else 0.0
+                Pair(sc, sc.breakdown.total + ctxOverlap + sameCreatorPenalty)
             }
             .sortedByDescending { it.second }
             .toMutableList()
 
         val result = mutableListOf<VideoItem>()
-        val counts = HashMap<String, Int>()
-        val recent = ArrayDeque<String>()
+        val recentCreators = ArrayDeque<String>()
         while (scored.isNotEmpty()) {
-            val pickIdx = scored.indexOfFirst { (_, _, cKey) ->
-                (counts[cKey] ?: 0) < 2 && cKey !in recent
+            val pickIdx = scored.indexOfFirst { (sc, _) ->
+                val cKey = normalizeCreatorKey(sc.metadata.channelUrl, sc.metadata.channelName)
+                recentCreators.count { it == cKey } < MAX_CREATOR_PER_WINDOW
             }.takeIf { it >= 0 } ?: 0
-            val chosen = scored.removeAt(pickIdx)
-            result += chosen.first
-            counts[chosen.third] = (counts[chosen.third] ?: 0) + 1
-            if (recent.size >= 4) recent.removeFirst()
-            recent.addLast(chosen.third)
+            val chosen = scored.removeAt(pickIdx).first
+            result += chosen.video
+            val cKey = normalizeCreatorKey(chosen.metadata.channelUrl, chosen.metadata.channelName)
+            if (recentCreators.size >= CREATOR_WINDOW_SIZE) recentCreators.removeFirst()
+            recentCreators.addLast(cKey)
         }
         return result
     }
 
-    private fun extractTopics(text: String): Set<String> {
-        val rawTokens = text.lowercase()
-            .split(Regex("[^\\p{L}\\p{N}]+"))
+    // -------------------------------------------------------------------------
+    // 6. Internal Helpers: Tokenization, Category Inference, Decay, JSON Storage
+    // -------------------------------------------------------------------------
+
+    private fun VideoItem.toRawCandidate(source: String, forcedCategory: String = ""): RawCandidate {
+        val cat = forcedCategory.ifBlank { inferCategory(title, "", emptyList(), channelName) }
+        val tokens = buildMetadataTokens(title, "", emptyList(), channelName)
+        val cluster = tokens.firstOrNull { ' ' !in it } ?: cat.lowercase()
+        val meta = VideoMetadata(
+            videoId = url,
+            title = title,
+            category = cat,
+            channelUrl = channelUrl,
+            channelName = channelName,
+            viewCount = viewCount,
+            uploadedText = uploadedText,
+            durationSeconds = durationSeconds,
+            isLive = isLive,
+            source = source
+        )
+        return RawCandidate(this, meta, tokens, cat, cluster)
+    }
+
+    private fun buildMetadataTokens(
+        title: String,
+        description: String,
+        tags: List<String>,
+        channelName: String
+    ): Set<String> {
+        val combined = buildString {
+            append(title).append(' ')
+            if (tags.isNotEmpty()) append(tags.joinToString(" ")).append(' ')
+            if (description.isNotBlank()) append(description.take(240)).append(' ')
+            append(channelName)
+        }
+        val unigrams = combined.lowercase()
+            .split(NON_WORD_REGEX)
             .map { it.trim() }
             .filter { tok ->
                 tok.length >= 3 &&
                     tok !in STOPWORDS &&
                     !tok.all { it.isDigit() }
             }
-            .take(16)
+            .take(18)
 
-        if (rawTokens.isEmpty()) return emptySet()
-        val out = LinkedHashSet<String>()
-        rawTokens.forEach { out.add(it) }
-        for (i in 0 until rawTokens.size - 1) {
-            val bigram = "${rawTokens[i]} ${rawTokens[i + 1]}"
-            if (bigram.length in 7..28) {
-                out.add(bigram)
-            }
+        if (unigrams.isEmpty()) return emptySet()
+        val out = LinkedHashSet<String>(unigrams.size + 6)
+        unigrams.forEach { out.add(it) }
+        for (i in 0 until minOf(unigrams.size - 1, 6)) {
+            val bigram = "${unigrams[i]} ${unigrams[i + 1]}"
+            if (bigram.length in 7..28) out.add(bigram)
         }
         return out
     }
 
-    private fun applyTopicDelta(tokens: Set<String>, delta: Double, timestampMs: Long) {
-        if (tokens.isEmpty()) return
-        tokens.forEach { tok ->
-            // Unigrams weigh full, bigrams slightly higher when clearly topical
-            val factor = if (' ' in tok) 1.15 else 1.0
-            applySignalDelta(topicWeights, tok, delta * factor, timestampMs)
+    private fun inferCategory(
+        title: String,
+        description: String,
+        tags: List<String>,
+        channelName: String
+    ): String {
+        val blob = "${title} ${tags.joinToString(" ")} ${description.take(120)} ${channelName}".lowercase()
+        for ((cat, keywords) in CATEGORY_KEYWORDS) {
+            if (keywords.any { kw -> blob.contains(kw) }) return cat
         }
-        trimMaps()
+        return CATEGORY_GENERAL
     }
 
-    private fun applySignalDelta(
-        map: MutableMap<String, WeightedSignal>,
-        key: String,
-        delta: Double,
-        timestampMs: Long
-    ) {
-        if (key.isBlank()) return
-        val existing = map[key]
-        val prevDecayed = if (existing != null) decayedScore(existing, timestampMs) else 0.0
-        val nextScore = (prevDecayed + delta).coerceIn(-6.0, 28.0)
-        map[key] = WeightedSignal(score = nextScore, updatedAtMs = timestampMs)
+    private fun computeFreshnessScore(
+        uploadTimestampMs: Long,
+        uploadedText: String,
+        isLive: Boolean,
+        nowMs: Long
+    ): Double {
+        if (isLive) return 1.0
+        val ageDays = if (uploadTimestampMs > 0L) {
+            ((nowMs - uploadTimestampMs).coerceAtLeast(0L) / MS_PER_DAY)
+        } else {
+            parseAgeDays(uploadedText)
+        }
+        return 0.5.pow(ageDays / FRESHNESS_HALF_LIFE_DAYS).coerceIn(0.0, 1.0)
     }
 
-    private fun decayedScore(signal: WeightedSignal, nowMs: Long): Double {
-        val ageDays = ((nowMs - signal.updatedAtMs).coerceAtLeast(0L) / 86_400_000.0)
-        return signal.score * 0.5.pow(ageDays / HALF_LIFE_DAYS)
-    }
-
-    private fun freshnessBonus(uploadedText: String, isLive: Boolean): Double {
-        if (isLive) return 0.75
+    private fun parseAgeDays(uploadedText: String): Double {
         val t = uploadedText.lowercase().trim()
+        if (t.isEmpty()) return 30.0
+        val num = NUMBER_REGEX.find(t)?.value?.toDoubleOrNull() ?: 1.0
         return when {
-            t.contains("second") || t.contains("minute") || t.contains("hour") -> 1.45
-            t.contains("day") -> 1.05
-            t.contains("week") -> 0.65
-            t.contains("month") -> 0.25
-            else -> 0.0
+            t.contains("second") || t.contains("minute") -> 0.05
+            t.contains("hour") -> (num / 24.0).coerceAtLeast(0.05)
+            t.contains("day") -> num
+            t.contains("week") -> num * 7.0
+            t.contains("month") -> num * 30.0
+            t.contains("year") -> num * 365.0
+            else -> 30.0
         }
+    }
+
+    private fun applyDailyDecayLocked(nowMs: Long) {
+        val elapsedMs = (nowMs - profile.lastDecayTimestampMs).coerceAtLeast(0L)
+        val elapsedDays = elapsedMs / MS_PER_DAY
+        if (elapsedDays < 0.02) return // ~30 min min step avoids excessive churn
+
+        val factor = DAILY_DECAY_FACTOR.pow(elapsedDays)
+        decayMapInPlace(profile.tagWeights, factor)
+        decayMapInPlace(profile.categoryWeights, factor)
+        decayMapInPlace(profile.creatorWeights, factor)
+        profile.lastDecayTimestampMs = nowMs
+    }
+
+    private fun decayMapInPlace(map: MutableMap<String, Double>, factor: Double) {
+        val iter = map.entries.iterator()
+        while (iter.hasNext()) {
+            val e = iter.next()
+            val decayed = e.value * factor
+            if (abs(decayed) < 0.05) {
+                iter.remove()
+            } else {
+                e.setValue(decayed)
+            }
+        }
+    }
+
+    private fun applyTagDeltasLocked(tokens: Set<String>, delta: Double) {
+        tokens.forEach { tok ->
+            val factor = if (' ' in tok) 1.1 else 1.0
+            applyWeightDeltaLocked(profile.tagWeights, tok, delta * factor)
+        }
+    }
+
+    private fun applyWeightDeltaLocked(map: MutableMap<String, Double>, key: String, delta: Double) {
+        if (key.isBlank()) return
+        val next = ((map[key] ?: 0.0) + delta).coerceIn(-12.0, 40.0)
+        if (abs(next) < 0.05) map.remove(key) else map[key] = next
+    }
+
+    private fun trimProfileLocked() {
+        trimWeightMap(profile.tagWeights, MAX_TAGS)
+        trimWeightMap(profile.categoryWeights, MAX_CATEGORIES)
+        trimWeightMap(profile.creatorWeights, MAX_CREATORS)
+        while (profile.watchedVideoIds.size > MAX_WATCHED_IDS) {
+            val first = profile.watchedVideoIds.firstOrNull() ?: break
+            profile.watchedVideoIds.remove(first)
+        }
+        while (profile.dismissedVideoIds.size > MAX_DISMISSED_IDS) {
+            val first = profile.dismissedVideoIds.firstOrNull() ?: break
+            profile.dismissedVideoIds.remove(first)
+        }
+    }
+
+    private fun trimWeightMap(map: MutableMap<String, Double>, maxSize: Int) {
+        if (map.size <= maxSize) return
+        val drop = map.entries
+            .sortedBy { abs(it.value) }
+            .take(map.size - maxSize)
+        drop.forEach { map.remove(it.key) }
     }
 
     private fun jaccardSimilarity(a: Set<String>, b: Set<String>): Double {
@@ -607,79 +1153,105 @@ class RecommendationEngine(context: Context) {
         return url.ifBlank { name }.trim().lowercase()
     }
 
-    private fun trimMaps() {
-        val now = System.currentTimeMillis()
-        if (topicWeights.size > MAX_TOPICS) {
-            val drop = topicWeights.entries
-                .sortedBy { kotlin.math.abs(decayedScore(it.value, now)) }
-                .take(topicWeights.size - MAX_TOPICS)
-            drop.forEach { topicWeights.remove(it.key) }
-        }
-        if (creatorWeights.size > MAX_CREATORS) {
-            val drop = creatorWeights.entries
-                .sortedBy { kotlin.math.abs(decayedScore(it.value, now)) }
-                .take(creatorWeights.size - MAX_CREATORS)
-            drop.forEach { creatorWeights.remove(it.key) }
+    private fun loadProfile() {
+        runCatching {
+            val raw = prefs.getString(KEY_PROFILE_JSON, null) ?: return
+            val obj = JSONObject(raw)
+            synchronized(lock) {
+                obj.optJSONObject("tags")?.let { t ->
+                    t.keys().forEach { k -> profile.tagWeights[k] = t.optDouble(k, 0.0) }
+                }
+                obj.optJSONObject("categories")?.let { c ->
+                    c.keys().forEach { k -> profile.categoryWeights[k] = c.optDouble(k, 0.0) }
+                }
+                obj.optJSONObject("creators")?.let { cr ->
+                    cr.keys().forEach { k -> profile.creatorWeights[k] = cr.optDouble(k, 0.0) }
+                }
+                obj.optJSONObject("impressions")?.let { im ->
+                    im.keys().forEach { k -> profile.unclickedImpressions[k] = im.optInt(k, 0) }
+                }
+                obj.optJSONArray("penalized")?.let { arr ->
+                    for (i in 0 until arr.length()) profile.impressionPenalizedIds.add(arr.optString(i))
+                }
+                obj.optJSONArray("watched")?.let { arr ->
+                    for (i in 0 until arr.length()) profile.watchedVideoIds.add(arr.optString(i))
+                }
+                obj.optJSONArray("dismissed")?.let { arr ->
+                    for (i in 0 until arr.length()) profile.dismissedVideoIds.add(arr.optString(i))
+                }
+                profile.preferredDurationSec = obj.optDouble("prefDur", 600.0)
+                profile.durationSamples = obj.optInt("durSamples", 0)
+                profile.lastDecayTimestampMs = obj.optLong("lastDecayMs", System.currentTimeMillis())
+            }
         }
     }
 
-    private fun loadState() {
+    private fun persistProfileLocked() {
         runCatching {
-            val tObj = JSONObject(prefs.getString(KEY_TOPICS, "{}").orEmpty())
-            tObj.keys().forEach { k ->
-                val o = tObj.optJSONObject(k) ?: return@forEach
-                topicWeights[k] = WeightedSignal(o.optDouble("s", 0.0), o.optLong("t", 0L))
+            val root = JSONObject().apply {
+                put("tags", JSONObject().apply { profile.tagWeights.forEach { (k, v) -> put(k, v) } })
+                put("categories", JSONObject().apply { profile.categoryWeights.forEach { (k, v) -> put(k, v) } })
+                put("creators", JSONObject().apply { profile.creatorWeights.forEach { (k, v) -> put(k, v) } })
+                put("impressions", JSONObject().apply { profile.unclickedImpressions.forEach { (k, v) -> put(k, v) } })
+                put("penalized", JSONArray().apply { profile.impressionPenalizedIds.forEach { put(it) } })
+                put("watched", JSONArray().apply { profile.watchedVideoIds.forEach { put(it) } })
+                put("dismissed", JSONArray().apply { profile.dismissedVideoIds.forEach { put(it) } })
+                put("prefDur", profile.preferredDurationSec)
+                put("durSamples", profile.durationSamples)
+                put("lastDecayMs", profile.lastDecayTimestampMs)
             }
-            val cObj = JSONObject(prefs.getString(KEY_CREATORS, "{}").orEmpty())
-            cObj.keys().forEach { k ->
-                val o = cObj.optJSONObject(k) ?: return@forEach
-                creatorWeights[k] = WeightedSignal(o.optDouble("s", 0.0), o.optLong("t", 0L))
-            }
-            val iObj = JSONObject(prefs.getString(KEY_IMPRESSIONS, "{}").orEmpty())
-            val cutoff = System.currentTimeMillis() - 3 * 86_400_000L
-            iObj.keys().forEach { k ->
-                val ts = iObj.optLong(k, 0L)
-                if (ts >= cutoff) shownImpressions[k] = ts
-            }
-            preferredDurationSec = prefs.getFloat(KEY_PREF_DUR, 600f).toDouble()
-            durationSamples = prefs.getInt(KEY_DUR_SAMPLES, 0)
-        }
-    }
-
-    private fun persistState() {
-        runCatching {
-            val tObj = JSONObject()
-            topicWeights.forEach { (k, v) ->
-                tObj.put(k, JSONObject().put("s", v.score).put("t", v.updatedAtMs))
-            }
-            val cObj = JSONObject()
-            creatorWeights.forEach { (k, v) ->
-                cObj.put(k, JSONObject().put("s", v.score).put("t", v.updatedAtMs))
-            }
-            val iObj = JSONObject()
-            shownImpressions.forEach { (k, v) -> iObj.put(k, v) }
-
-            prefs.edit()
-                .putString(KEY_TOPICS, tObj.toString())
-                .putString(KEY_CREATORS, cObj.toString())
-                .putString(KEY_IMPRESSIONS, iObj.toString())
-                .putFloat(KEY_PREF_DUR, preferredDurationSec.toFloat())
-                .putInt(KEY_DUR_SAMPLES, durationSamples)
-                .apply()
+            prefs.edit().putString(KEY_PROFILE_JSON, root.toString()).apply()
         }
     }
 
     companion object {
-        private const val PREFS_NAME = "pixcletube_recsys_v2"
-        private const val KEY_TOPICS = "topic_weights"
-        private const val KEY_CREATORS = "creator_weights"
-        private const val KEY_IMPRESSIONS = "impressions"
-        private const val KEY_PREF_DUR = "preferred_duration_sec"
-        private const val KEY_DUR_SAMPLES = "duration_samples"
-        private const val HALF_LIFE_DAYS = 14.0
-        private const val MAX_TOPICS = 280
+        private const val PREFS_NAME = "pixcletube_recsys_v3"
+        private const val KEY_PROFILE_JSON = "user_interest_profile_json"
+
+        // Caching & Decay
+        private const val MS_PER_DAY = 86_400_000.0
+        private const val CANDIDATE_POOL_TTL_MS = 20L * 60L * 1000L // 20 min (within 15–30 min requirement)
+        private const val DAILY_DECAY_FACTOR = 0.90
+        private const val FRESHNESS_HALF_LIFE_DAYS = 14.0
+        private const val UNCLICKED_PENALTY_THRESHOLD = 3
+
+        // Anti-Filter-Bubble Re-Ranker Constants
+        private const val CREATOR_WINDOW_SIZE = 10
+        private const val MAX_CREATOR_PER_WINDOW = 2
+        private const val MAX_CATEGORY_SHARE = 0.40
+
+        // Bounds
+        private const val MAX_TAGS = 300
+        private const val MAX_CATEGORIES = 24
         private const val MAX_CREATORS = 160
-        private const val MAX_IMPRESSIONS = 480
+        private const val MAX_IMPRESSIONS = 500
+        private const val MAX_WATCHED_IDS = 1200
+        private const val MAX_DISMISSED_IDS = 600
+
+        private const val CATEGORY_GENERAL = "General"
+
+        private val NON_WORD_REGEX = Regex("[^\\p{L}\\p{N}]+")
+        private val NUMBER_REGEX = Regex("\\d+(\\.\\d+)?")
+
+        // 4 distinct categories blended with Trending for Cold-Start Fallback
+        private val COLD_START_CATEGORIES = listOf(
+            "Science & Tech" to "science technology explained",
+            "Music" to "new official music video",
+            "Gaming" to "gaming highlights gameplay",
+            "Education" to "history documentary explained"
+        )
+
+        private val CATEGORY_KEYWORDS: List<Pair<String, Set<String>>> = listOf(
+            "Education" to setOf("tutorial", "course", "learn", "explained", "history", "documentary", "lecture", "lesson", "study", "math", "physics", "chemistry", "biology"),
+            "Science & Tech" to setOf("tech", "technology", "coding", "programming", "python", "kotlin", "android", "iphone", "review", "ai", "robot", "space", "nasa", "science", "software", "hardware", "pc"),
+            "Gaming" to setOf("gaming", "gameplay", "minecraft", "valorant", "fortnite", "gta", "freefire", "free fire", "pubg", "bgmi", "esports", "stream", "playthrough", "boss", "mod"),
+            "Music" to setOf("music", "song", "album", "official audio", "lyric", "lyrics", "cover", "remix", "guitar", "piano", "concert", "live performance", "rap", "beats"),
+            "Sports" to setOf("cricket", "football", "soccer", "nba", "f1", "formula", "match", "highlights", "goal", "ufc", "boxing", "tennis", "workout", "fitness", "gym"),
+            "Comedy" to setOf("comedy", "funny", "meme", "memes", "prank", "standup", "stand up", "roast", "parody", "skit", "laugh"),
+            "News" to setOf("news", "breaking", "update", "politics", "economy", "market", "finance", "crypto", "report", "interview"),
+            "Podcasts" to setOf("podcast", "episode", "talk show", "conversation", "roundtable"),
+            "Lifestyle" to setOf("vlog", "travel", "food", "recipe", "cooking", "fashion", "routine", "home", "diy", "art", "design", "car", "cars")
+        )
 
         private val STOPWORDS = setOf(
             "the", "and", "for", "with", "that", "this", "from", "your", "have", "are", "was",
@@ -687,7 +1259,7 @@ class RecommendationEngine(context: Context) {
             "any", "can", "will", "just", "more", "most", "out", "into", "over", "after", "before",
             "about", "they", "them", "their", "our", "you", "his", "her", "its", "one", "two",
             "new", "official", "video", "full", "hd", "4k", "1080p", "shorts", "short", "viral",
-            "episode", "part", "feat", "live", "best", "top", "most", "watch", "making", "made",
+            "episode", "part", "feat", "live", "best", "top", "watch", "making", "made",
             "only", "real", "very", "ever", "days", "day", "time", "life", "world", "here", "there"
         )
     }

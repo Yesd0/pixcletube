@@ -16,6 +16,7 @@ import com.glasstube.app.shorts.ShortItem
 import com.glasstube.app.ui.screens.YouTubeWebSheetMode
 import com.glasstube.app.data.extractor.ChannelDetails
 import com.glasstube.app.data.extractor.ChannelSearchItem
+import com.glasstube.app.data.extractor.InteractionType
 import com.glasstube.app.data.extractor.SearchDurationFilter
 import com.glasstube.app.data.extractor.SearchSortFilter
 import com.glasstube.app.data.extractor.SearchTypeFilter
@@ -596,11 +597,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 database.playlistDao().removeItem(playlistId, video.url)
             } else {
                 database.playlistDao().upsertItem(video.toPlaylistItem(playlistId))
-                recommendationEngine.recordPositiveFeedback(
+                recommendationEngine.recordInteraction(
+                    type = InteractionType.SHARE,
+                    videoId = video.url,
                     title = video.title,
                     channelUrl = video.channelUrl,
-                    channelName = video.channelName,
-                    strength = 3.2
+                    channelName = video.channelName
                 )
             }
             database.playlistDao().touchPlaylist(playlistId)
@@ -664,7 +666,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         isLoading = false
                     )
                 } else {
-                    loadRecommendedHome(history, searches, subs)
+                    loadRecommendedHome(history, searches, subs, forceRefresh = true)
                 }
             }
         } else {
@@ -753,7 +755,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun loadRecommendedHome(
         history: List<WatchHistoryEntity>,
         searches: List<SearchHistoryEntity>,
-        subs: List<SubscriptionEntity>
+        subs: List<SubscriptionEntity>,
+        forceRefresh: Boolean = false
     ) {
         homeLoadJob?.cancel()
         homeLoadJob = viewModelScope.launch {
@@ -773,7 +776,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     searchHistory = searches,
                     subscriptions = subs,
                     playlistItems = savedItems,
-                    targetCount = 36
+                    targetCount = 36,
+                    forceRefresh = forceRefresh
                 )
             }.onSuccess { videos ->
                 _homeState.value = HomeUiState(
@@ -1461,6 +1465,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         subscriberCount = subscriberCount
                     )
                 )
+                recommendationEngine.recordInteraction(
+                    type = InteractionType.SUBSCRIBE,
+                    videoId = channelUrl,
+                    title = channelName,
+                    channelUrl = channelUrl,
+                    channelName = channelName
+                )
             }
             if (youtubeWebRepository.hasValidAuthCookies()) {
                 youtubeWebRepository.setSubscriptionStatus(
@@ -1484,11 +1495,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             playerManager.uiState.value.activeVideo
                 ?.takeIf { it.url == videoUrl }
                 ?.let { details ->
-                    recommendationEngine.recordPositiveFeedback(
+                    recommendationEngine.recordInteraction(
+                        type = InteractionType.LIKE,
+                        videoId = details.url,
                         title = details.title,
+                        description = details.description,
                         channelUrl = details.channelUrl,
-                        channelName = details.channelName,
-                        strength = 3.8
+                        channelName = details.channelName
                     )
                 }
         }
