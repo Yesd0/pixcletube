@@ -177,10 +177,10 @@ fun SettingsScreen(
                     .padding(horizontal = 16.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp)
             ) {
-                // 1. Appearance & Frosted Glass
+                // 1. Dock Liquid Glass
                 SettingsSection(
                     icon = Icons.Rounded.BlurOn,
-                    title = "Appearance & Glass",
+                    title = "Dock Liquid Glass",
                     subtitle = activePreset.description
                 ) {
                     // Live Frosted / Liquid Glass Preview Box
@@ -298,7 +298,7 @@ fun SettingsScreen(
                     )
 
                     SettingSliderRow(
-                        label = "Glass Rim & Sheen",
+                        label = "Liquid Light Bending",
                         valueText = if (refractionDraft < 0.05f) "Off" else "${(refractionDraft * 100).roundToInt()}%",
                         value = refractionDraft,
                         valueRange = 0f..1.4f,

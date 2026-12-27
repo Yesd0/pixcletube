@@ -3,13 +3,11 @@ package com.glasstube.app.ui.theme
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -37,14 +35,17 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeInput
 import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.blur.HazeBlurStyle
-import dev.chrisbanes.haze.blur.hazeBlur
+import dev.chrisbanes.haze.glass.GlassOptics
+import dev.chrisbanes.haze.glass.GlassStyle
+import dev.chrisbanes.haze.glass.OpticalSizeValue
+import dev.chrisbanes.haze.glass.RefractionProfile
+import dev.chrisbanes.haze.glass.hazeGlass
 
 @Immutable
 data class GlassConfig(
-    val frostedBlurDp: Float = 24f,
-    val opacity: Float = 0.60f,
-    val refractionLevel: Float = 0.35f,
+    val frostedBlurDp: Float = 18f,
+    val opacity: Float = 0.34f,
+    val refractionLevel: Float = 0.78f,
     val isMinimal: Boolean = false
 )
 
@@ -63,36 +64,37 @@ fun AmbientMonochromeBackdrop(modifier: Modifier = Modifier) {
 }
 
 /**
- * Completely rebuilt artifact-free frosted glass modifier:
- * - Uses Haze 2.2.0 `hazeBlur` (NOT `hazeGlass` with `RefractionProfile.Edge`, which drew an
- *   internal rectangular seam/line inside rounded & custom shapes).
- * - Applies true GPU Gaussian blur clipped cleanly to [shape].
- * - Overlays a smooth translucent frosted tint + delicate top-edge light sheen.
- * - Draws a single continuous outer rim stroke directly along [shape]'s true outline via
- *   `drawOutline` so both rounded rectangles AND custom generic silhouettes (like the dock with
- *   centered mini-tab) render with zero inner rectangle line or seam.
+ * Apple Liquid Glass surface — reserved EXCLUSIVELY for the floating bottom dock
+ * (and the Live Dock Glass Preview inside Settings).
+ *
+ * Root cause fix for the old rectangle seam:
+ *  - We now pass `shape(shape)` directly into `GlassStyle` so Haze 2.2's masking,
+ *    curved lens refraction, and lighting follow the exact rounded corners.
+ *  - We use `RefractionProfile.Surface` (smooth curved Apple-style lens bending across
+ *    the surface) instead of `RefractionProfile.Edge` (which drew an inner box seam).
+ *  - We explicitly zero out Haze's internal `edgeOutline` and draw a single crisp
+ *    specular hairline along the exact shape perimeter via `drawOutline`.
  */
 @Composable
 fun Modifier.liquidGlassOverlay(
     hazeState: HazeState,
     shape: Shape = RoundedCornerShape(18.dp),
-    borderWidth: Dp = 0.85.dp,
+    borderWidth: Dp = 0.75.dp,
     edgeRefractionWidth: Dp = 14.dp,
     refractionMultiplier: Float? = null,
     overrideBlurDp: Float? = null,
     overrideOpacity: Float? = null
 ): Modifier {
     val cfg = LocalGlassConfig.current
-    val effRimStrength = (refractionMultiplier ?: cfg.refractionLevel).coerceIn(0f, 1.4f)
+    val effRefraction = (refractionMultiplier ?: cfg.refractionLevel).coerceIn(0f, 1.4f)
     val effBlur = (overrideBlurDp ?: cfg.frostedBlurDp).coerceIn(0f, 28f)
-    val effOpacity = (overrideOpacity ?: cfg.opacity).coerceIn(0.08f, 0.94f)
+    val effOpacity = (overrideOpacity ?: cfg.opacity).coerceIn(0.06f, 0.94f)
 
-    val usePureSolid = cfg.isMinimal || effBlur < 0.8f
-    val topAlpha = (0.14f + 0.22f * effRimStrength).coerceIn(0.10f, 0.50f)
-    val midAlpha = (0.05f + 0.08f * effRimStrength).coerceIn(0.03f, 0.20f)
-    val botAlpha = (0.10f + 0.16f * effRimStrength).coerceIn(0.07f, 0.36f)
-    val rimWidthDp = (borderWidth.value + effRimStrength * 0.22f).coerceIn(0.55f, 1.4f).dp
+    val usePureSolid = cfg.isMinimal || (effBlur < 0.8f && effRefraction < 0.06f)
 
+    val topAlpha = (0.20f + 0.24f * effRefraction).coerceIn(0.16f, 0.56f)
+    val midAlpha = (0.06f + 0.07f * effRefraction).coerceIn(0.04f, 0.18f)
+    val botAlpha = (0.14f + 0.18f * effRefraction).coerceIn(0.10f, 0.40f)
     val rimBrush = Brush.verticalGradient(
         colors = listOf(
             Color.White.copy(alpha = topAlpha),
@@ -101,54 +103,56 @@ fun Modifier.liquidGlassOverlay(
         )
     )
 
-    val sheenBrush = Brush.verticalGradient(
-        colors = listOf(
-            Color.White.copy(alpha = (0.06f + 0.05f * effRimStrength).coerceAtMost(0.14f)),
-            Color.Transparent
-        )
-    )
-
-    val tintColor = if (usePureSolid) {
-        Color(0xFF141418).copy(alpha = effOpacity.coerceAtLeast(0.88f))
-    } else {
-        Color(0xFF101015).copy(alpha = effOpacity)
-    }
-
-    val blurStyle = remember(effBlur) {
-        HazeBlurStyle {
-            blurRadius(effBlur.dp)
-        }
-    }
-
-    val base = this
-        .clip(shape)
-        .let { m ->
-            if (usePureSolid) {
-                m.background(tintColor)
-            } else {
-                m.hazeBlur(
-                    input = HazeInput.Sources(hazeState),
-                    style = blurStyle
-                ).background(tintColor)
+    if (usePureSolid) {
+        val solidTint = Color(0xFF141418).copy(alpha = effOpacity.coerceAtLeast(0.88f))
+        return this
+            .clip(shape)
+            .background(solidTint)
+            .drawWithContent {
+                drawContent()
+                val outline = shape.createOutline(size, layoutDirection, this)
+                drawOutline(outline = outline, brush = rimBrush, style = Stroke(width = borderWidth.toPx()))
             }
-        }
-        .background(sheenBrush)
-
-    return base.drawWithContent {
-        drawContent()
-        val strokePx = rimWidthDp.toPx()
-        val outline = shape.createOutline(size, layoutDirection, this)
-        drawOutline(
-            outline = outline,
-            brush = rimBrush,
-            style = Stroke(width = strokePx)
-        )
     }
+
+    val safeStrength = (0.24f + effRefraction * 0.52f).coerceIn(0.0f, 0.96f)
+    val safeDisplacement = (4.dp + 12.dp * effRefraction).coerceIn(0.dp, 22.dp)
+    val safeHeightFraction = (0.18f + effRefraction * 0.16f).coerceIn(0.10f, 0.42f)
+    val darkTint = Color(0xFF0E0E14).copy(alpha = effOpacity)
+
+    val style = remember(shape, darkTint, effBlur, safeStrength, safeDisplacement, safeHeightFraction) {
+        GlassStyle.clear.then {
+            shape(shape)
+            tint(darkTint)
+            edgeOutline(color = Color.Transparent, width = 0.dp)
+            optics(
+                GlassOptics.clear.copy(
+                    blurRadius = OpticalSizeValue.Fixed(effBlur.dp),
+                    refractionProfile = RefractionProfile.Surface,
+                    refractionStrength = safeStrength,
+                    refractionHeightFraction = safeHeightFraction,
+                    refractionDisplacement = safeDisplacement
+                )
+            )
+        }
+    }
+
+    return this
+        .clip(shape)
+        .hazeGlass(
+            input = HazeInput.Sources(hazeState),
+            style = style
+        )
+        .drawWithContent {
+            drawContent()
+            val outline = shape.createOutline(size, layoutDirection, this)
+            drawOutline(outline = outline, brush = rimBrush, style = Stroke(width = borderWidth.toPx()))
+        }
 }
 
 /**
- * Clean rounded-corner glass container used for the top-right Search + Settings capsule
- * directly matching the user's blueprint.
+ * Clean matte rounded-corner container for header controls (Search + Settings, Accounts).
+ * Deliberately does NOT use glass/blur so Liquid Glass stays exclusively on the dock.
  */
 @Composable
 fun GlassActionBox(
@@ -157,42 +161,18 @@ fun GlassActionBox(
     shape: Shape = RoundedCornerShape(14.dp),
     content: @Composable BoxScope.() -> Unit
 ) {
-    val styled = if (hazeState != null) {
-        modifier.liquidGlassOverlay(
-            hazeState = hazeState,
-            shape = shape,
-            borderWidth = 0.85.dp
-        )
-    } else {
-        val cfg = LocalGlassConfig.current
-        val rimAlpha = (0.18f + 0.16f * cfg.refractionLevel).coerceIn(0.14f, 0.42f)
-        val fillBrush = Brush.verticalGradient(
-            colors = listOf(
-                Color(0xFF23232A).copy(alpha = 0.78f),
-                Color(0xFF15151B).copy(alpha = 0.84f)
-            )
-        )
-        val rimBrush = Brush.verticalGradient(
-            colors = listOf(
-                Color.White.copy(alpha = rimAlpha),
-                Color.White.copy(alpha = rimAlpha * 0.35f),
-                Color.White.copy(alpha = rimAlpha * 0.65f)
-            )
-        )
-        modifier
-            .clip(shape)
-            .background(fillBrush)
-            .border(0.85.dp, rimBrush, shape)
-    }
     Box(
-        modifier = styled,
+        modifier = modifier
+            .clip(shape)
+            .background(MonochromeColors.Graphite)
+            .border(0.8.dp, MonochromeColors.BorderHairline, shape),
         contentAlignment = Alignment.Center,
         content = content
     )
 }
 
 /**
- * Floating circular glass action button (top Account & Search controls).
+ * Clean matte circular action button (glass is reserved exclusively for the dock).
  */
 @Composable
 fun ClearGlassCircleButton(
@@ -206,12 +186,9 @@ fun ClearGlassCircleButton(
     Box(
         modifier = modifier
             .size(size)
-            .liquidGlassOverlay(
-                hazeState = hazeState,
-                shape = CircleShape,
-                borderWidth = 0.9.dp,
-                refractionMultiplier = refractionMultiplier
-            )
+            .clip(CircleShape)
+            .background(MonochromeColors.Graphite)
+            .border(0.8.dp, MonochromeColors.BorderHairline, CircleShape)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
         content = content

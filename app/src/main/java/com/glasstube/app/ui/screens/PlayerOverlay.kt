@@ -153,7 +153,6 @@ import com.glasstube.app.data.extractor.VideoStreamOption
 import com.glasstube.app.player.PlayerUiState
 import com.glasstube.app.ui.CommentsUiState
 import com.glasstube.app.ui.LiveChatUiState
-import com.glasstube.app.ui.components.CompactVideoRow
 import com.glasstube.app.ui.components.SubscribeRedButton
 import com.glasstube.app.ui.components.VerifiedBadge
 import com.glasstube.app.ui.components.VideoFeedCard
@@ -1796,16 +1795,17 @@ private fun VideoDetailsBody(
                     Text(
                         text = "Up Next",
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
                     )
                 }
 
                 items(activeVideo.relatedVideos, key = { it.url }) { related ->
-                    CompactVideoRow(
+                    VideoFeedCard(
                         video = related,
-                        showChannelAvatar = true,
+                        showQuickActions = false,
                         onClick = { onPlayRelated(related.url) },
-                        onMoreClick = onSaveRelatedToPlaylist?.let { cb -> { cb(related) } }
+                        onChannelClick = { onOpenChannel(related.channelUrl) },
+                        onSaveToPlaylist = onSaveRelatedToPlaylist?.let { cb -> { cb(related) } }
                     )
                 }
             }

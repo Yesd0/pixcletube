@@ -36,6 +36,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -78,6 +79,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -90,25 +92,18 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Outline
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Density
-import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -996,78 +991,13 @@ private fun AccountCircleButton(
 }
 
 /**
- * Exact implementation of the user's paper drawing (Photo 12.49.58.jpg & 12.41.42.jpg):
- * A single continuous rounded-rectangle frosted glass dock (NOT fully circular pill ends!)
- * with a small compact beveled trapezoid shape rising seamlessly from top-center when a video
- * is playing in the background. Zero seam, zero double border, zero rectangle line artifact.
+ * Floating rounded-rectangle Apple Liquid Glass dock (NOT fully circular pill ends!)
+ * with a compact centered Liquid Glass mini-player tab perched seamlessly above it.
+ *
+ * Uses native `RoundedCornerShape` on both surfaces so Haze 2.2's `GlassStyle.shape(...)`
+ * applies real curved Apple Liquid Glass light bending with zero inner rectangle seam.
+ * Supports BOTH tapping AND sliding the mini-tab upward to expand the video player.
  */
-private class DockedMiniTabBarShape(
-    private val cornerRadius: Dp = 18.dp,
-    private val tabHeight: Dp = 0.dp,
-    private val tabBaseWidthFraction: Float = 0.68f,
-    private val tabSlope: Dp = 14.dp,
-    private val tabTopRadius: Dp = 9.dp,
-    private val shoulderRadius: Dp = 6.dp
-) : Shape {
-    override fun createOutline(
-        size: Size,
-        layoutDirection: LayoutDirection,
-        density: Density
-    ): Outline = with(density) {
-        val w = size.width
-        val h = size.height
-        val tH = tabHeight.toPx().coerceIn(0f, (h * 0.5f).coerceAtLeast(0f))
-        val dockH = (h - tH).coerceAtLeast(1f)
-        val cR = cornerRadius.toPx().coerceAtMost(minOf(w, dockH) * 0.44f)
-
-        if (tH <= 1f) {
-            return@with Outline.Rounded(
-                RoundRect(Rect(0f, 0f, w, h), CornerRadius(cR, cR))
-            )
-        }
-
-        val baseTopY = tH
-        val baseW = (w * tabBaseWidthFraction).coerceIn(120f, (w - cR * 2f - 8f).coerceAtLeast(120f))
-        val baseLeft = (w - baseW) / 2f
-        val baseRight = baseLeft + baseW
-        val slopePx = tabSlope.toPx().coerceAtMost(baseW * 0.14f)
-        val topLeft = baseLeft + slopePx
-        val topRight = baseRight - slopePx
-        val topR = tabTopRadius.toPx().coerceAtMost(minOf(tH * 0.42f, (topRight - topLeft) * 0.25f))
-        val sR = shoulderRadius.toPx().coerceAtMost(((baseLeft - cR) * 0.6f).coerceAtLeast(2f))
-
-        val path = Path().apply {
-            moveTo(0f, h - cR)
-            lineTo(0f, baseTopY + cR)
-            quadraticTo(0f, baseTopY, cR, baseTopY)
-
-            // Left shoulder seamlessly rising into the compact trapezoid top shape
-            lineTo(baseLeft - sR, baseTopY)
-            quadraticTo(baseLeft, baseTopY, baseLeft + slopePx * 0.22f, baseTopY - tH * 0.22f)
-            lineTo(topLeft - slopePx * 0.18f, tH * 0.18f)
-            quadraticTo(topLeft, 0f, topLeft + topR, 0f)
-
-            // Flat top edge of mini-player trapezoid
-            lineTo(topRight - topR, 0f)
-
-            // Right angled flank curving down cleanly onto the dock top edge
-            quadraticTo(topRight, 0f, topRight + slopePx * 0.18f, tH * 0.18f)
-            lineTo(baseRight - slopePx * 0.22f, baseTopY - tH * 0.22f)
-            quadraticTo(baseRight, baseTopY, baseRight + sR, baseTopY)
-
-            // Rounded-rectangle dock perimeter (soft rounded corners, not fully circular)
-            lineTo(w - cR, baseTopY)
-            quadraticTo(w, baseTopY, w, baseTopY + cR)
-            lineTo(w, h - cR)
-            quadraticTo(w, h, w - cR, h)
-            lineTo(cR, h)
-            quadraticTo(0f, h, 0f, h - cR)
-            close()
-        }
-        Outline.Generic(path)
-    }
-}
-
 @Composable
 private fun BlueprintFloatingGlassDock(
     selectedTab: AppTab,
@@ -1085,55 +1015,86 @@ private fun BlueprintFloatingGlassDock(
     onClosePlayer: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val animatedTabHeight by animateDpAsState(
-        targetValue = if (hasMiniPlayer) 38.dp else 0.dp,
-        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
-        label = "dockMiniTabHeight"
-    )
-    val dockShape = remember(animatedTabHeight) {
-        DockedMiniTabBarShape(
-            cornerRadius = 18.dp,
-            tabHeight = animatedTabHeight,
-            tabBaseWidthFraction = 0.68f,
-            tabSlope = 14.dp,
-            tabTopRadius = 9.dp,
-            shoulderRadius = 6.dp
-        )
+    val dockShape = remember { RoundedCornerShape(18.dp) }
+    val miniTabShape = remember {
+        RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 4.dp, bottomEnd = 4.dp)
     }
+    var dragOffsetY by remember { mutableFloatStateOf(0f) }
     val progress = if (playerState.durationMs > 0L) {
         (playerState.positionMs.toFloat() / playerState.durationMs.toFloat()).coerceIn(0f, 1f)
     } else 0f
 
     Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .liquidGlassOverlay(
-                hazeState = hazeState,
-                shape = dockShape,
-                borderWidth = 0.9.dp
-            ),
+        modifier = modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // Compact centered background-video-playing shape fused right on top of the dock
-        if (animatedTabHeight > 4.dp) {
+        // Compact centered background-video-playing Liquid Glass shape on top of the dock
+        AnimatedVisibility(
+            visible = hasMiniPlayer,
+            enter = slideInVertically { it / 2 } + fadeIn(tween(180)),
+            exit = slideOutVertically { it / 2 } + fadeOut(tween(150))
+        ) {
             Box(
                 modifier = Modifier
-                    .fillMaxWidth(0.60f)
-                    .height(animatedTabHeight)
+                    .fillMaxWidth(0.64f)
+                    .height(42.dp)
+                    .graphicsLayer { translationY = dragOffsetY.coerceIn(-48f, 0f) }
+                    .liquidGlassOverlay(
+                        hazeState = hazeState,
+                        shape = miniTabShape,
+                        borderWidth = 0.75.dp
+                    )
+                    .pointerInput(Unit) {
+                        var totalDrag = 0f
+                        detectVerticalDragGestures(
+                            onDragStart = {
+                                totalDrag = 0f
+                                dragOffsetY = 0f
+                            },
+                            onVerticalDrag = { change, dragAmount ->
+                                totalDrag += dragAmount
+                                if (dragAmount < 0f || dragOffsetY < 0f) {
+                                    dragOffsetY = (dragOffsetY + dragAmount * 0.7f).coerceIn(-48f, 0f)
+                                    change.consume()
+                                }
+                            },
+                            onDragEnd = {
+                                val shouldExpand = totalDrag < -36f
+                                dragOffsetY = 0f
+                                totalDrag = 0f
+                                if (shouldExpand) onExpandPlayer()
+                            },
+                            onDragCancel = {
+                                dragOffsetY = 0f
+                                totalDrag = 0f
+                            }
+                        )
+                    }
                     .clickable(enabled = hasMiniPlayer, onClick = onExpandPlayer)
             ) {
+                // Subtle centered swipe-up pill handle
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 4.dp)
+                        .width(24.dp)
+                        .height(2.5.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Color(0x66FFFFFF))
+                )
+
                 Row(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(start = 12.dp, end = 10.dp, top = 2.dp, bottom = 3.dp),
+                        .padding(start = 10.dp, end = 8.dp, top = 7.dp, bottom = 3.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Box(
                         modifier = Modifier
-                            .width(28.dp)
+                            .width(30.dp)
                             .aspectRatio(16f / 9f)
-                            .clip(RoundedCornerShape(4.dp))
+                            .clip(RoundedCornerShape(5.dp))
                             .background(Color(0xFF1A1A20)),
                         contentAlignment = Alignment.Center
                     ) {
@@ -1176,7 +1137,7 @@ private fun BlueprintFloatingGlassDock(
                     } else {
                         Box(
                             modifier = Modifier
-                                .size(22.dp)
+                                .size(24.dp)
                                 .clip(CircleShape)
                                 .clickable(onClick = onTogglePlayPause),
                             contentAlignment = Alignment.Center
@@ -1185,14 +1146,14 @@ private fun BlueprintFloatingGlassDock(
                                 imageVector = if (playerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                                 contentDescription = if (playerState.isPlaying) "Pause" else "Play",
                                 tint = Color.White,
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(17.dp)
                             )
                         }
                     }
 
                     Box(
                         modifier = Modifier
-                            .size(20.dp)
+                            .size(22.dp)
                             .clip(CircleShape)
                             .clickable(onClick = onClosePlayer),
                         contentAlignment = Alignment.Center
@@ -1206,12 +1167,12 @@ private fun BlueprintFloatingGlassDock(
                     }
                 }
 
-                // Subtle red progress hairline along the bottom edge of the compact tab
+                // Subtle red progress hairline along the bottom edge of the mini-tab
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .fillMaxWidth(0.84f)
-                        .height(1.8.dp)
+                        .fillMaxWidth(0.90f)
+                        .height(2.dp)
                         .clip(RoundedCornerShape(50))
                         .background(Color(0x33FFFFFF))
                 ) {
@@ -1225,11 +1186,16 @@ private fun BlueprintFloatingGlassDock(
             }
         }
 
-        // Main rounded-rectangle Dock Row: Home | Shorts | Subs | Profile
+        // Main rounded-rectangle Apple Liquid Glass Dock Row: Home | Shorts | Subs | Profile
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(62.dp)
+                .liquidGlassOverlay(
+                    hazeState = hazeState,
+                    shape = dockShape,
+                    borderWidth = 0.8.dp
+                )
                 .padding(horizontal = 10.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically
