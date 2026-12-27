@@ -122,7 +122,9 @@ fun Modifier.liquidGlassOverlay(
 
     val style = remember(shape, darkTint, effBlur, safeStrength, safeDisplacement, safeHeightFraction) {
         GlassStyle.clear.then {
-            shape(shape)
+            if (shape is RoundedCornerShape) {
+                shape(shape)
+            }
             tint(darkTint)
             edgeOutline(color = Color.Transparent, width = 0.dp)
             optics(
