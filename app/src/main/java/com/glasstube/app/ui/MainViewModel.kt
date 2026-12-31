@@ -689,8 +689,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     ?: details.videoStreams.firstOrNull()
                 startDownload(details, q, details.audioStreams.firstOrNull(), audioOnly = false)
                 showFeedback("Download started: ${video.title.take(32)}")
-            }.onFailure {
-                showFeedback("Could not start download right now.")
+            }.onFailure { err ->
+                val reason = err.localizedMessage?.take(120)?.ifBlank { null } ?: "Unknown error"
+                showFeedback("Download failed: $reason", durationMs = 4_800L)
             }
         }
     }
@@ -723,11 +724,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _tasteSummary.value = recommendationEngine.getTasteSummary()
     }
 
-    private fun showFeedback(message: String) {
+    private fun showFeedback(message: String, durationMs: Long = 2_600L) {
         feedbackToastJob?.cancel()
         _feedbackToast.value = message
         feedbackToastJob = viewModelScope.launch {
-            delay(2_600L)
+            delay(durationMs)
             _feedbackToast.value = null
         }
     }
@@ -1518,12 +1519,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             errorMessage = null
                         )
                     }
-                }.onFailure {
-                    _searchState.update { current ->
-                        current.copy(
-                            isLoading = false,
-                            errorMessage = "No playable video found for code $normalizedCode"
-                        )
+                }.onFailure { err ->
+                    val fallbackItem = repository.fetchVideoMetadataFallback(decodedCodeUrl)
+                    if (_searchState.value.activeQuery != normalizedCode) return@launch
+                    if (fallbackItem != null) {
+                        _searchState.update { current ->
+                            current.copy(
+                                rawVideos = listOf(fallbackItem),
+                                rawShorts = emptyList(),
+                                rawChannels = emptyList(),
+                                videos = listOf(fallbackItem),
+                                shorts = emptyList(),
+                                channels = emptyList(),
+                                nextPage = null,
+                                isLoading = false,
+                                errorMessage = null
+                            )
+                        }
+                    } else {
+                        val reason = err.localizedMessage?.take(90).orEmpty()
+                        _searchState.update { current ->
+                            current.copy(
+                                isLoading = false,
+                                errorMessage = if (reason.isNotBlank()) {
+                                    "Video lookup failed for $normalizedCode: $reason"
+                                } else {
+                                    "No playable video found for code $normalizedCode"
+                                }
+                            )
+                        }
                     }
                 }
             }

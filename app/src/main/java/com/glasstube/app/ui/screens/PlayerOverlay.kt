@@ -916,7 +916,10 @@ fun ExpandedPlayerScreen(
                 }
 
                 val stageError = state.errorMessage
-                if (stageError != null && !state.isLoadingStream && !state.isInPipMode) {
+                val isInitialLoadFailure = stageError != null &&
+                    state.activeVideo == null &&
+                    state.offlineDownload == null
+                if (stageError != null && !isInitialLoadFailure && !state.isLoadingStream && !state.isInPipMode) {
                     Column(
                         modifier = Modifier
                             .align(Alignment.Center)
@@ -931,15 +934,26 @@ fun ExpandedPlayerScreen(
                         Text(
                             text = stageError,
                             style = MaterialTheme.typography.bodyMedium.copy(color = MonochromeColors.PureLight),
-                            maxLines = 3,
+                            maxLines = 4,
                             overflow = TextOverflow.Ellipsis
                         )
-                        MonochromeGlassPill(
-                            label = "Retry",
-                            icon = Icons.Rounded.Refresh,
-                            selected = true,
-                            onClick = onRetry
-                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            MonochromeGlassPill(
+                                label = "Retry",
+                                icon = Icons.Rounded.Refresh,
+                                selected = true,
+                                onClick = onRetry
+                            )
+                            MonochromeGlassPill(
+                                label = "Copy error",
+                                icon = Icons.Rounded.ContentCopy,
+                                onClick = {
+                                    val cm = ambientContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("PixcleTube Playback Error", stageError))
+                                    onToast?.invoke("Error copied")
+                                }
+                            )
+                        }
                     }
                 }
 
@@ -1051,26 +1065,79 @@ fun ExpandedPlayerScreen(
                     }
 
                     state.errorMessage != null && state.activeVideo == null && state.offlineDownload == null -> {
+                        val errDetails = state.errorMessage
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .padding(24.dp),
+                                .padding(20.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             FrostedGlassCard(modifier = Modifier.fillMaxWidth()) {
                                 Column(
-                                    modifier = Modifier.padding(20.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .verticalScroll(rememberScrollState())
+                                        .padding(20.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
                                     Text(
                                         text = "Could not load video",
-                                        style = MaterialTheme.typography.titleMedium
+                                        style = MaterialTheme.typography.titleMedium.copy(
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MonochromeColors.PureLight
+                                        )
                                     )
-                                    Spacer(modifier = Modifier.height(8.dp))
-                                    Text(
-                                        text = state.errorMessage,
-                                        style = MaterialTheme.typography.bodyMedium
-                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(Color(0xFF0A0A0D))
+                                            .border(0.8.dp, MonochromeColors.SpecularDim, RoundedCornerShape(12.dp))
+                                            .padding(12.dp)
+                                    ) {
+                                        androidx.compose.foundation.text.selection.SelectionContainer {
+                                            Text(
+                                                text = errDetails,
+                                                style = MaterialTheme.typography.bodySmall.copy(
+                                                    color = MonochromeColors.Silver,
+                                                    lineHeight = 18.sp
+                                                )
+                                            )
+                                        }
+                                    }
+                                    Row(
+                                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        MonochromeGlassPill(
+                                            label = "Retry",
+                                            icon = Icons.Rounded.Refresh,
+                                            selected = true,
+                                            onClick = onRetry
+                                        )
+                                        MonochromeGlassPill(
+                                            label = "Copy error",
+                                            icon = Icons.Rounded.ContentCopy,
+                                            onClick = {
+                                                val cm = ambientContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                cm?.setPrimaryClip(ClipData.newPlainText("PixcleTube Playback Error", errDetails))
+                                                onToast?.invoke("Error copied")
+                                            }
+                                        )
+                                        MonochromeGlassPill(
+                                            label = "Close",
+                                            icon = Icons.Rounded.Close,
+                                            onClick = onMinimize
+                                        )
+                                    }
+                                    if (!isYouTubeConnected || errDetails.contains("LOGIN_REQUIRED", ignoreCase = true) || errDetails.contains("cookies", ignoreCase = true)) {
+                                        MonochromeGlassPill(
+                                            label = if (isYouTubeConnected) "Refresh YouTube Sign-in" else "Sign in to YouTube",
+                                            icon = Icons.Rounded.Login,
+                                            onClick = onRequireSignIn
+                                        )
+                                    }
                                 }
                             }
                         }

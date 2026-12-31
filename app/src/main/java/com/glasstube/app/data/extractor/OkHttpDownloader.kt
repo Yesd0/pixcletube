@@ -55,6 +55,24 @@ class OkHttpDownloader(
     val client: OkHttpClient = HttpClientProvider.sharedClient
 ) : Downloader() {
 
+    private val scopedYoutubeAuthHeaders = ThreadLocal<Map<String, String>?>()
+
+    /**
+     * Temporarily attaches signed-in YouTube auth headers (Cookie / SAPISIDHASH) strictly to
+     * www.youtube.com / m.youtube.com requests on this IO thread during a synchronous NewPipe fallback.
+     * Never sent to googlevideo.com, youtubei.googleapis.com, or non-browser Innertube clients.
+     */
+    fun <T> withYoutubeAuthHeaders(headers: Map<String, String>, block: () -> T): T {
+        if (headers.isEmpty()) return block()
+        val previous = scopedYoutubeAuthHeaders.get()
+        scopedYoutubeAuthHeaders.set(headers)
+        return try {
+            block()
+        } finally {
+            if (previous == null) scopedYoutubeAuthHeaders.remove() else scopedYoutubeAuthHeaders.set(previous)
+        }
+    }
+
     @Throws(IOException::class, ReCaptchaException::class)
     override fun execute(request: Request): Response {
         val url = request.url()
@@ -64,13 +82,49 @@ class OkHttpDownloader(
 
         val okRequestBuilder = okhttp3.Request.Builder().url(url)
 
+        val authHeaders = scopedYoutubeAuthHeaders.get()
+        val injectAuth = !authHeaders.isNullOrEmpty() && shouldAttachYoutubeAuth(url, dataToSend)
+
         var hasUserAgent = false
         for ((name, values) in headers) {
             if (name.equals("User-Agent", ignoreCase = true)) {
                 hasUserAgent = true
             }
+            if (injectAuth && (
+                    name.equals("Authorization", ignoreCase = true) ||
+                        name.equals("X-Goog-AuthUser", ignoreCase = true) ||
+                        name.equals("X-Goog-PageId", ignoreCase = true)
+                    )
+            ) {
+                continue
+            }
+            if (injectAuth && name.equals("Cookie", ignoreCase = true)) {
+                val userCookie = authHeaders?.get("Cookie").orEmpty()
+                if (userCookie.isNotBlank()) {
+                    val existing = values.joinToString("; ")
+                    val merged = if (existing.contains("CONSENT=") && !userCookie.contains("CONSENT=")) {
+                        val consentPart = existing.split(';').map { it.trim() }.firstOrNull { it.startsWith("CONSENT=") }
+                        if (!consentPart.isNullOrBlank()) "$userCookie; $consentPart" else userCookie
+                    } else {
+                        userCookie
+                    }
+                    okRequestBuilder.header("Cookie", merged)
+                    continue
+                }
+            }
             for (value in values) {
                 okRequestBuilder.addHeader(name, value)
+            }
+        }
+        if (injectAuth && authHeaders != null) {
+            authHeaders.forEach { (k, v) ->
+                if (v.isNotBlank()) {
+                    if (k.equals("Cookie", ignoreCase = true) && headers.keys.any { it.equals("Cookie", ignoreCase = true) }) {
+                        // Already merged above.
+                    } else {
+                        okRequestBuilder.header(k, v)
+                    }
+                }
             }
         }
         if (!hasUserAgent) {
@@ -106,6 +160,23 @@ class OkHttpDownloader(
                 response.request.url.toString()
             )
         }
+    }
+
+    private fun shouldAttachYoutubeAuth(url: String, dataToSend: ByteArray?): Boolean {
+        val lower = url.lowercase()
+        val allowedHost = lower.startsWith("https://www.youtube.com/") ||
+            lower.startsWith("https://m.youtube.com/") ||
+            lower.startsWith("https://youtube.com/")
+        if (!allowedHost) return false
+        if (lower.contains("/youtubei/v1/player") && dataToSend != null && dataToSend.isNotEmpty() && dataToSend.size < 16_384) {
+            val payload = String(dataToSend, Charsets.UTF_8)
+            val isNativeAnonymousClient = payload.contains("\"ANDROID_VR\"") ||
+                payload.contains("\"IOS\"") ||
+                payload.contains("\"ANDROID\"") ||
+                payload.contains("\"VISIONOS\"")
+            if (isNativeAnonymousClient) return false
+        }
+        return true
     }
 
     companion object {

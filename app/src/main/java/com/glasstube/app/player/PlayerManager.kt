@@ -63,7 +63,7 @@ data class PlayerUiState(
     val errorMessage: String? = null
 ) {
     val hasActiveSession: Boolean
-        get() = activeVideo != null || offlineDownload != null || isLoadingStream
+        get() = activeVideo != null || offlineDownload != null || isLoadingStream || !errorMessage.isNullOrBlank()
 
     val displayTitle: String
         get() = activeVideo?.title ?: offlineDownload?.title.orEmpty()
@@ -1041,6 +1041,13 @@ class PlayerManager(
     }
 
     fun setExpanded(expanded: Boolean) {
+        if (!expanded) {
+            val st = _uiState.value
+            if (st.activeVideo == null && st.offlineDownload == null && !st.isLoadingStream) {
+                stopAndClose()
+                return
+            }
+        }
         _uiState.update { it.copy(isExpanded = expanded, isFullscreen = if (!expanded) false else it.isFullscreen) }
     }
 

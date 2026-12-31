@@ -1,5 +1,8 @@
 package com.glasstube.app.shorts
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.view.LayoutInflater
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
@@ -165,6 +168,8 @@ fun ShortsScreen(
     var showOptionsDialog by remember { mutableStateOf(false) }
     var activeShortsSegment by remember { mutableIntStateOf(1) }
     var pendingSkipVideoId by remember { mutableStateOf<String?>(null) }
+    var lastShortError by remember { mutableStateOf<String?>(null) }
+    var consecutiveResolveFailures by remember { mutableIntStateOf(0) }
     var playJob by remember { mutableStateOf<Job?>(null) }
     var prefetchJob by remember { mutableStateOf<Job?>(null) }
     val resolvedCache = remember { mutableStateMapOf<String, ShortStreamSource>() }
@@ -259,6 +264,8 @@ fun ShortsScreen(
             preparedVideoId = null
             renderedVideoId = null
             hasRenderedCurrentSource = false
+            isResolvingCurrent = false
+            isBufferingVideo = false
         }
     }
 
@@ -332,10 +339,13 @@ fun ShortsScreen(
             val cached = resolvedCache[item.videoId]
             val source = if (cached != null) {
                 isResolvingCurrent = false
+                consecutiveResolveFailures = 0
+                lastShortError = null
                 shortsRepository.applyPreferredAudio(cached, preferredAudioCode)
                     .also { putResolvedCache(item.videoId, it, item.videoId) }
             } else {
                 isResolvingCurrent = true
+                lastShortError = null
                 val res = shortsRepository.resolveShortStream(item.videoId, preferredAudioCode)
                 if (activePlayableVideoId == item.videoId) {
                     isResolvingCurrent = false
@@ -344,10 +354,17 @@ fun ShortsScreen(
                 if (resolved == null) {
                     if (allowStartPlayback && activePlayableVideoId == item.videoId) {
                         isBufferingVideo = false
-                        pendingSkipVideoId = item.videoId
+                        val errText = res.exceptionOrNull()?.localizedMessage ?: "Unable to play this Short right now."
+                        lastShortError = errText
+                        consecutiveResolveFailures += 1
+                        if (consecutiveResolveFailures < 2 && latestItems.size > 1) {
+                            pendingSkipVideoId = item.videoId
+                        }
                     }
                     return@launch
                 }
+                consecutiveResolveFailures = 0
+                lastShortError = null
                 putResolvedCache(item.videoId, resolved, item.videoId)
                 resolved
             }
@@ -763,6 +780,58 @@ fun ShortsScreen(
                                 color = MonochromeColors.PureLight,
                                 modifier = Modifier.align(Alignment.Center)
                             )
+                        } else if (isCurrentPage && !isScrolling && !lastShortError.isNullOrBlank() && !revealVideoThrough) {
+                            val errDetails = lastShortError.orEmpty()
+                            Column(
+                                modifier = Modifier
+                                    .align(Alignment.Center)
+                                    .padding(horizontal = 24.dp)
+                                    .clip(RoundedCornerShape(22.dp))
+                                    .background(Color(0xE80A0A0D))
+                                    .border(1.dp, MonochromeColors.SpecularMid, RoundedCornerShape(22.dp))
+                                    .padding(18.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "Could not play Short",
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        color = MonochromeColors.PureLight,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                )
+                                Text(
+                                    text = errDetails,
+                                    style = MaterialTheme.typography.bodySmall.copy(color = MonochromeColors.Silver),
+                                    maxLines = 5,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    MonochromeGlassPill(
+                                        label = "Retry",
+                                        icon = Icons.Rounded.Refresh,
+                                        selected = true,
+                                        onClick = {
+                                            consecutiveResolveFailures = 0
+                                            lastShortError = null
+                                            shortsRepository.invalidateCachedStream(shortItem.videoId)
+                                            resolvedCache.remove(shortItem.videoId)
+                                            prepareAndPlay(shortItem, allowStartPlayback = true)
+                                        }
+                                    )
+                                    MonochromeGlassPill(
+                                        label = "Copy",
+                                        onClick = {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                            cm?.setPrimaryClip(ClipData.newPlainText("PixcleTube Short Error", errDetails))
+                                        }
+                                    )
+                                    MonochromeGlassPill(
+                                        label = "Back",
+                                        onClick = onBack
+                                    )
+                                }
+                            }
                         } else if (isCurrentPage && !isScrolling && isUserPaused) {
                             Box(
                                 modifier = Modifier

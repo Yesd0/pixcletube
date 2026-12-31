@@ -134,6 +134,32 @@ class YouTubeWebRepository(context: Context) {
             extractCookieValue(raw, "__Secure-3PAPISID") != null
     }
 
+    /**
+     * Builds authenticated YouTube headers (Cookie + SAPISIDHASH + X-Goog-AuthUser + optional X-Goog-PageId)
+     * for fallback playback extraction. Must be called from a background/IO thread.
+     */
+    fun buildAuthHeadersForYoutube(): Map<String, String> {
+        if (isDisconnecting) return emptyMap()
+        val cookies = getEffectiveCookies()
+        if (cookies.isBlank()) return emptyMap()
+        val auth = buildSapisidAuthHeader(cookies) ?: return emptyMap()
+        val headers = LinkedHashMap<String, String>(4)
+        headers["Cookie"] = cookies
+        headers["Authorization"] = auth
+        headers["X-Goog-AuthUser"] = getActiveAuthUser()
+        val pageId = getActivePageId()
+        if (pageId.isNotBlank()) {
+            headers["X-Goog-PageId"] = pageId
+        }
+        return headers
+    }
+
+    fun ensureWebConfigForPlayer(): Pair<String?, String> {
+        val cookies = if (isDisconnecting) "" else getEffectiveCookies()
+        ensureWebClientConfig(cookies)
+        return cachedApiKey to (cachedClientVersion ?: FALLBACK_CLIENT_VERSION)
+    }
+
     private fun getEffectiveCookies(): String {
         if (isDisconnecting) return ""
         val saved = getStoredCookies()

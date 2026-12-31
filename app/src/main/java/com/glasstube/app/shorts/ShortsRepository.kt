@@ -80,7 +80,8 @@ data class ShortsFeedBatch(
  */
 class ShortsRepository(
     context: Context,
-    private val youtubeRepository: YoutubeRepository
+    private val youtubeRepository: YoutubeRepository,
+    private val authHeadersProvider: (() -> Map<String, String>)? = null
 ) {
     private val appContext = context.applicationContext
     private val seenPrefs = appContext.getSharedPreferences(PREFS_SEEN_SHORTS, Context.MODE_PRIVATE)
@@ -426,12 +427,46 @@ class ShortsRepository(
             resolverScope.launch {
                 try {
                     val resolvedResult = runCatching {
+                        val errors = mutableListOf<String>()
+
                         // Fast path 1: ANDROID_VR Innertube JSON (~150-350ms)
-                        runCatching { resolveViaInnertubeVr(videoId) }.getOrNull()?.let { return@runCatching it }
+                        val vr = executeInnertubePlayerWithError(buildVrRequest(videoId), VR_UA)
+                        vr.first?.let { return@runCatching it }
+                        errors += "VR: ${vr.second ?: "no streams"}"
+
                         // Fast path 2: IOS Innertube JSON (~150-350ms fallback)
-                        runCatching { resolveViaInnertubeIos(videoId) }.getOrNull()?.let { return@runCatching it }
-                        // Reliable fallback: NewPipe HTML/JS extraction
-                        resolveViaNewPipeWatch(videoId)
+                        val ios = executeInnertubePlayerWithError(buildIosRequest(videoId), IOS_UA)
+                        ios.first?.let { return@runCatching it }
+                        errors += "IOS: ${ios.second ?: "no streams"}"
+
+                        // Fast path 3: ANDROID Innertube JSON fallback
+                        val android = executeInnertubePlayerWithError(buildAndroidRequest(videoId), ANDROID_UA)
+                        android.first?.let { return@runCatching it }
+                        errors += "ANDROID: ${android.second ?: "no streams"}"
+
+                        // Fast path 4: Anonymous NewPipe HTML/JS extraction
+                        val npAnon = runCatching { resolveViaNewPipeWatch(videoId, emptyMap()) }
+                        npAnon.getOrNull()?.let { return@runCatching it }
+                        errors += "NP: ${summarizeShortError(npAnon.exceptionOrNull())}"
+
+                        // Authenticated fallback using saved YouTube WebView cookies + SAPISIDHASH
+                        val authHeaders = runCatching { authHeadersProvider?.invoke().orEmpty() }.getOrDefault(emptyMap())
+                        if (authHeaders.isNotEmpty()) {
+                            val (liveApiKey, liveWebVersion) = youtubeRepository.getWebClientConfig()
+                            for (clientName in listOf("WEB", "MWEB", "TVHTML5")) {
+                                val (req, ua) = buildBrowserAuthRequest(videoId, clientName, liveApiKey, liveWebVersion, authHeaders)
+                                val authRes = executeInnertubePlayerWithError(req, ua)
+                                authRes.first?.let { return@runCatching it }
+                                errors += "${clientName}_AUTH: ${authRes.second ?: "no streams"}"
+                            }
+                            val npAuth = runCatching { resolveViaNewPipeWatch(videoId, authHeaders) }
+                            npAuth.getOrNull()?.let { return@runCatching it }
+                            errors += "NP_AUTH: ${summarizeShortError(npAuth.exceptionOrNull())}"
+                        } else {
+                            errors += "AUTH: no saved login cookies"
+                        }
+
+                        error("Short unavailable (${errors.joinToString(" | ")})")
                     }
                     resolvedResult.onSuccess {
                         streamCache[videoId] = it
@@ -528,10 +563,29 @@ class ShortsRepository(
         }
     }
 
-    private fun resolveViaNewPipeWatch(videoId: String): ShortStreamSource {
+    private fun summarizeShortError(t: Throwable?): String {
+        if (t == null) return "no streams"
+        val cls = t.javaClass.simpleName
+        val msg = t.message.orEmpty().trim()
+        return when {
+            cls.contains("SignInConfirmNotBot", ignoreCase = true) ||
+                msg.contains("not a bot", ignoreCase = true) ||
+                msg.contains("a bot", ignoreCase = true) -> "LOGIN_REQUIRED (bot check)"
+            msg.isNotBlank() -> "$cls: ${msg.replace('\n', ' ').take(56)}"
+            else -> cls
+        }
+    }
+
+    private fun resolveViaNewPipeWatch(videoId: String, authHeaders: Map<String, String>): ShortStreamSource {
         youtubeRepository.ensureInitialized()
         val watchUrl = "https://www.youtube.com/watch?v=$videoId"
-        val info = StreamInfo.getInfo(ServiceList.YouTube, watchUrl)
+        val info = if (authHeaders.isNotEmpty()) {
+            youtubeRepository.downloader.withYoutubeAuthHeaders(authHeaders) {
+                StreamInfo.getInfo(ServiceList.YouTube, watchUrl)
+            }
+        } else {
+            StreamInfo.getInfo(ServiceList.YouTube, watchUrl)
+        }
 
         val audioOptions = info.audioStreams.orEmpty()
             .filter { it.isUrl && it.content.isNotBlank() }
@@ -710,13 +764,143 @@ class ShortsRepository(
             .build()
     }
 
+    private fun buildAndroidRequest(videoId: String): Request {
+        val body = JSONObject().apply {
+            put("videoId", videoId)
+            put("contentCheckOk", true)
+            put("racyCheckOk", true)
+            put(
+                "context",
+                JSONObject().put(
+                    "client",
+                    JSONObject()
+                        .put("clientName", "ANDROID")
+                        .put("clientVersion", "20.10.38")
+                        .put("androidSdkVersion", 34)
+                        .put("hl", "en")
+                        .put("gl", regionCode)
+                )
+            )
+        }
+        return Request.Builder()
+            .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .header("User-Agent", ANDROID_UA)
+            .header("Content-Type", "application/json")
+            .header("X-YouTube-Client-Name", "3")
+            .header("X-YouTube-Client-Version", "20.10.38")
+            .build()
+    }
+
+    private fun buildBrowserAuthRequest(
+        videoId: String,
+        clientName: String,
+        liveApiKey: String?,
+        liveWebVersion: String,
+        authHeaders: Map<String, String>
+    ): Pair<Request, String> {
+        val origin: String
+        val clientVer: String
+        val clientId: String
+        val ua: String
+        when (clientName) {
+            "MWEB" -> {
+                origin = "https://m.youtube.com"
+                clientVer = "2.20250320.01.00"
+                clientId = "2"
+                ua = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
+            }
+            "TVHTML5" -> {
+                origin = "https://www.youtube.com"
+                clientVer = "7.20250319.10.00"
+                clientId = "7"
+                ua = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
+            }
+            else -> {
+                origin = "https://www.youtube.com"
+                clientVer = liveWebVersion
+                clientId = "1"
+                ua = OkHttpDownloader.DEFAULT_USER_AGENT
+            }
+        }
+        val body = JSONObject().apply {
+            put("videoId", videoId)
+            put("contentCheckOk", true)
+            put("racyCheckOk", true)
+            put(
+                "context",
+                JSONObject().put(
+                    "client",
+                    JSONObject()
+                        .put("clientName", clientName)
+                        .put("clientVersion", clientVer)
+                        .put("hl", "en")
+                        .put("gl", regionCode)
+                )
+            )
+        }
+        val url = if (!liveApiKey.isNullOrBlank()) {
+            "$origin/youtubei/v1/player?key=$liveApiKey&prettyPrint=false"
+        } else {
+            "$origin/youtubei/v1/player?prettyPrint=false"
+        }
+        val builder = Request.Builder()
+            .url(url)
+            .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .header("User-Agent", ua)
+            .header("Content-Type", "application/json")
+            .header("Origin", "https://www.youtube.com")
+            .header("Referer", "$origin/watch?v=$videoId")
+            .header("X-Origin", "https://www.youtube.com")
+            .header("X-YouTube-Client-Name", clientId)
+            .header("X-YouTube-Client-Version", clientVer)
+        authHeaders.forEach { (k, v) ->
+            if (v.isNotBlank()) builder.header(k, v)
+        }
+        return builder.build() to ua
+    }
+
+    private fun executeInnertubePlayerWithError(req: Request, ua: String): Pair<ShortStreamSource?, String?> {
+        val json = try {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null to "HTTP ${resp.code}"
+                val text = resp.body.string()
+                if (text.isBlank()) return null to "empty body"
+                JSONObject(text)
+            }
+        } catch (t: Throwable) {
+            return null to summarizeShortError(t)
+        }
+        val ps = json.optJSONObject("playabilityStatus")
+        val status = ps?.optString("status").orEmpty()
+        if (status.isNotBlank() && !status.equals("OK", ignoreCase = true)) {
+            val reason = ps?.optString("reason").orEmpty().trim().take(56)
+            return null to (if (reason.isNotBlank()) "$status: $reason" else status)
+        }
+        val source = parseInnertubeStreamingData(json, ua)
+        return if (source != null) {
+            source to null
+        } else {
+            val sd = json.optJSONObject("streamingData")
+            var ciphers = 0
+            sd?.optJSONArray("formats")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    if (o.optString("url").isBlank() && (o.has("signatureCipher") || o.has("cipher"))) ciphers++
+                }
+            }
+            sd?.optJSONArray("adaptiveFormats")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    if (o.optString("url").isBlank() && (o.has("signatureCipher") || o.has("cipher"))) ciphers++
+                }
+            }
+            null to (if (ciphers > 0) "cipher-only ($ciphers)" else "no direct urls")
+        }
+    }
+
     private fun executeInnertubePlayer(req: Request, ua: String): ShortStreamSource? {
-        val json = client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return null
-            val text = resp.body?.string().orEmpty()
-            if (text.isBlank()) null else JSONObject(text)
-        } ?: return null
-        return parseInnertubeStreamingData(json, ua)
+        return executeInnertubePlayerWithError(req, ua).first
     }
 
     private fun executeInnertubePlayerWithMeta(
@@ -952,6 +1136,8 @@ class ShortsRepository(
             "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
         private const val VR_UA =
             "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+        private const val ANDROID_UA =
+            "com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US) gzip"
 
         private val SHORTS_SEED_CHANNELS = listOf(
             "https://www.youtube.com/@YouTube",

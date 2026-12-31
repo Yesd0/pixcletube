@@ -414,16 +414,19 @@ private fun GlassTubeRoot(
         }
     }
 
+    val isPlayerOverlayVisible = playerState.isExpanded && playerState.hasActiveSession
+
     LaunchedEffect(
         playerState.isFullscreen,
-        playerState.hasActiveSession,
+        playerState.activeVideo,
+        playerState.offlineDownload,
         playerState.isExpanded,
         accountState.isYouTubeSignInOpen,
         view
     ) {
         val allowFullscreen =
             playerState.isFullscreen &&
-                playerState.hasActiveSession &&
+                (playerState.activeVideo != null || playerState.offlineDownload != null) &&
                 playerState.isExpanded &&
                 !accountState.isYouTubeSignInOpen
         if (playerState.isFullscreen && !allowFullscreen) {
@@ -434,7 +437,7 @@ private fun GlassTubeRoot(
 
     BackHandler(
         enabled = channelState.isOpen ||
-            playerState.isExpanded ||
+            isPlayerOverlayVisible ||
             searchState.isOpen ||
             accountState.isOpen ||
             accountState.isYouTubeSignInOpen ||
@@ -449,7 +452,7 @@ private fun GlassTubeRoot(
             accountState.isYouTubeSignInOpen -> viewModel.closeYouTubeSignIn()
             shortCommentsUrl != null -> viewModel.closeShortComments()
             playerState.isFullscreen -> viewModel.playerManager.setFullscreen(false)
-            playerState.isExpanded -> viewModel.playerManager.setExpanded(false)
+            isPlayerOverlayVisible -> viewModel.playerManager.setExpanded(false)
             isSettingsOpen -> viewModel.closeSettings()
             activePlaylist != null -> viewModel.closePlaylist()
             channelState.isOpen -> viewModel.closeChannel()
@@ -515,7 +518,7 @@ private fun GlassTubeRoot(
 
                 AppTab.SHORTS -> {
                     val isShortsActive = selectedTab == AppTab.SHORTS &&
-                        !playerState.isExpanded &&
+                        !isPlayerOverlayVisible &&
                         !channelState.isOpen &&
                         !accountState.isOpen &&
                         !accountState.isYouTubeSignInOpen &&
@@ -594,7 +597,7 @@ private fun GlassTubeRoot(
         val hideDockForScroll = (selectedTab == AppTab.HOME && !searchState.isOpen && !channelState.isOpen && !isHomeChromeVisible) ||
             (searchState.isOpen && !channelState.isOpen && !isSearchChromeVisible)
         val showBottomDock = !accountState.isYouTubeSignInOpen &&
-            !playerState.isExpanded &&
+            !isPlayerOverlayVisible &&
             !(searchState.isOpen && isImeVisible) &&
             !isFullModalOpen &&
             !hideDockForScroll
@@ -805,7 +808,7 @@ private fun GlassTubeRoot(
 
         // Expanded Native Video/Audio Player Sheet
         AnimatedVisibility(
-            visible = playerState.isExpanded && playerState.hasActiveSession,
+            visible = isPlayerOverlayVisible,
             enter = slideInVertically { it / 2 } + fadeIn(),
             exit = slideOutVertically { it / 2 } + fadeOut()
         ) {
@@ -990,7 +993,7 @@ private fun GlassTubeRoot(
                         color = Color.White,
                         fontWeight = FontWeight.Medium
                     ),
-                    maxLines = 1,
+                    maxLines = 3,
                     overflow = TextOverflow.Ellipsis
                 )
             }

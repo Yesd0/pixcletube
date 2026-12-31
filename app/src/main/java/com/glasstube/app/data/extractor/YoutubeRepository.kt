@@ -46,7 +46,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  * video streams, and channel data via NewPipeExtractor.
  */
 class YoutubeRepository(
-    val downloader: OkHttpDownloader = OkHttpDownloader()
+    val downloader: OkHttpDownloader = OkHttpDownloader(),
+    private val authHeadersProvider: (() -> Map<String, String>)? = null,
+    private val webConfigProvider: (() -> Pair<String?, String>)? = null
 ) {
     private val initialized = AtomicBoolean(false)
     @Volatile
@@ -328,6 +330,74 @@ class YoutubeRepository(
         }
     }
 
+    fun getAuthHeaders(): Map<String, String> =
+        runCatching { authHeadersProvider?.invoke().orEmpty() }.getOrDefault(emptyMap())
+
+    fun getWebClientConfig(): Pair<String?, String> =
+        runCatching { webConfigProvider?.invoke() ?: (null to "2.20250320.01.00") }
+            .getOrDefault(null to "2.20250320.01.00")
+
+    /**
+     * Lightweight YouTube oEmbed metadata lookup for `#code` search when stream extraction is blocked.
+     */
+    suspend fun fetchVideoMetadataFallback(videoUrl: String): VideoItem? = withContext(Dispatchers.IO) {
+        val normalizedUrl = normalizePlayableVideoUrl(videoUrl)
+        val videoId = VideoCode.extractAnyVideoId(normalizedUrl)
+            ?: VideoCode.extractAnyVideoId(videoUrl)
+            ?: return@withContext null
+        runCatching {
+            val oembedUrl = "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=$videoId&format=json"
+            val req = Request.Builder()
+                .url(oembedUrl)
+                .header("User-Agent", OkHttpDownloader.DEFAULT_USER_AGENT)
+                .build()
+            HttpClientProvider.sharedClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body.string()
+                if (body.isBlank()) return@use null
+                val json = JSONObject(body)
+                val title = json.optString("title").trim()
+                if (title.isBlank()) return@use null
+                val author = json.optString("author_name").trim()
+                val authorUrl = json.optString("author_url").trim()
+                val thumb = json.optString("thumbnail_url").trim()
+                    .ifBlank { "https://i.ytimg.com/vi/$videoId/hqdefault.jpg" }
+                VideoItem(
+                    url = "https://www.youtube.com/watch?v=$videoId",
+                    title = title,
+                    channelName = author,
+                    channelUrl = authorUrl,
+                    thumbnailUrl = thumb,
+                    channelAvatarUrl = if (authorUrl.isNotBlank()) ChannelAvatarCache.get(authorUrl) else "",
+                    durationSeconds = 0L,
+                    viewCount = -1L,
+                    uploadedText = "",
+                    isLive = false
+                )
+            }
+        }.getOrNull()
+    }
+
+    private data class InnertubeAttemptResult(
+        val details: VideoDetails? = null,
+        val error: String? = null
+    )
+
+    private fun summarizeExtractionError(t: Throwable): String {
+        val cls = t.javaClass.simpleName
+        val msg = t.message.orEmpty().trim()
+        return when {
+            cls.contains("SignInConfirmNotBot", ignoreCase = true) ||
+                msg.contains("not a bot", ignoreCase = true) ||
+                msg.contains("a bot", ignoreCase = true) -> "LOGIN_REQUIRED (bot check)"
+            cls.contains("AgeRestricted", ignoreCase = true) -> "AGE_RESTRICTED"
+            cls.contains("PrivateContent", ignoreCase = true) -> "PRIVATE"
+            cls.contains("GeographicRestriction", ignoreCase = true) -> "GEO_BLOCKED"
+            msg.isNotBlank() -> "$cls: ${msg.replace('\n', ' ').take(64)}"
+            else -> cls
+        }
+    }
+
     suspend fun fetchVideoDetails(
         videoUrl: String,
         forceBackupClient: String? = null
@@ -339,178 +409,292 @@ class YoutubeRepository(
 
         if (forceBackupClient != null) {
             if (videoId.isNullOrBlank()) error("Invalid YouTube video ID for backup client")
-            val backup = runCatching {
-                fetchVideoDetailsViaInnertube(videoId, normalizedUrl, forceBackupClient)
-            }.getOrNull()
-            return@withContext backup ?: error("Backup client $forceBackupClient returned no playable streams")
+            val isAuthClient = forceBackupClient.endsWith("_AUTH", ignoreCase = true)
+            val baseClient = forceBackupClient.removeSuffix("_AUTH")
+            val authHeaders = if (isAuthClient) getAuthHeaders() else emptyMap()
+            val backup = fetchVideoDetailsViaInnertube(videoId, normalizedUrl, baseClient, authHeaders)
+            return@withContext backup.details
+                ?: error("$forceBackupClient failed: ${backup.error ?: "no playable streams"}")
         }
 
-        val newPipeDetails = runCatching {
-            val info = if (normalizedUrl != videoUrl) {
-                runCatching {
-                    StreamInfo.getInfo(ServiceList.YouTube, videoUrl)
-                }.recoverCatching {
-                    StreamInfo.getInfo(ServiceList.YouTube, normalizedUrl)
-                }.getOrThrow()
-            } else {
-                StreamInfo.getInfo(ServiceList.YouTube, videoUrl)
+        val clientErrors = mutableListOf<String>()
+
+        fun extractViaNewPipe(useAuth: Boolean): Pair<VideoDetails?, String?> {
+            return try {
+                val info = if (useAuth) {
+                    val authHeaders = getAuthHeaders()
+                    if (authHeaders.isEmpty()) return null to "not signed in"
+                    downloader.withYoutubeAuthHeaders(authHeaders) {
+                        StreamInfo.getInfo(ServiceList.YouTube, normalizedUrl)
+                    }
+                } else {
+                    if (normalizedUrl != videoUrl) {
+                        runCatching {
+                            StreamInfo.getInfo(ServiceList.YouTube, videoUrl)
+                        }.recoverCatching {
+                            StreamInfo.getInfo(ServiceList.YouTube, normalizedUrl)
+                        }.getOrThrow()
+                    } else {
+                        StreamInfo.getInfo(ServiceList.YouTube, videoUrl)
+                    }
+                }
+
+                val isLive = info.streamType == StreamType.LIVE_STREAM ||
+                    info.streamType == StreamType.AUDIO_LIVE_STREAM
+
+                val audioOptions = buildAudioOptions(info.audioStreams.orEmpty())
+                val combinedVideoOptions = buildVideoOptions(
+                    progressive = info.videoStreams.orEmpty(),
+                    adaptive = info.videoOnlyStreams.orEmpty(),
+                    preferVideoOnly = audioOptions.size > 1,
+                    hasAudio = audioOptions.isNotEmpty()
+                )
+                val related = mapInfoItems(info.relatedItems.orEmpty()).videos
+
+                val resolvedChannelAvatar = bestImageUrl(info.uploaderAvatars)
+                ChannelAvatarCache.put(info.uploaderUrl.orEmpty(), resolvedChannelAvatar)
+                val descriptionText = TextCleaner.cleanDescription(info.description?.content.orEmpty())
+                val chapters = extractChapters(
+                    rawSegments = info.streamSegments.orEmpty().mapNotNull { seg ->
+                        val startMs = seg.startTimeSeconds.toLong().coerceAtLeast(0L) * 1000L
+                        val title = seg.title.orEmpty().trim()
+                        if (title.isBlank()) null else VideoChapter(title = title, startMs = startMs)
+                    },
+                    description = descriptionText,
+                    durationSeconds = info.duration
+                )
+
+                val mapped = VideoDetails(
+                    url = info.url.ifBlank { normalizedUrl },
+                    title = info.name.orEmpty(),
+                    channelName = info.uploaderName.orEmpty(),
+                    channelUrl = info.uploaderUrl.orEmpty(),
+                    channelAvatarUrl = resolvedChannelAvatar,
+                    subscriberCount = info.uploaderSubscriberCount,
+                    viewCount = info.viewCount,
+                    likeCount = info.likeCount,
+                    uploadDate = info.textualUploadDate.orEmpty(),
+                    description = descriptionText,
+                    thumbnailUrl = bestImageUrl(info.thumbnails),
+                    durationSeconds = info.duration,
+                    isLive = isLive,
+                    hlsUrl = info.hlsUrl?.takeIf { it.isNotBlank() },
+                    dashMpdUrl = info.dashMpdUrl?.takeIf { it.isNotBlank() },
+                    videoStreams = combinedVideoOptions,
+                    audioStreams = audioOptions,
+                    relatedVideos = related,
+                    chapters = chapters,
+                    extractedClient = if (useAuth) "NEWPIPE_AUTH" else "NEWPIPE"
+                )
+                mapped to null
+            } catch (t: Throwable) {
+                null to summarizeExtractionError(t)
             }
+        }
 
-            val isLive = info.streamType == StreamType.LIVE_STREAM ||
-                info.streamType == StreamType.AUDIO_LIVE_STREAM
-
-            val audioOptions = buildAudioOptions(info.audioStreams.orEmpty())
-            val combinedVideoOptions = buildVideoOptions(
-                progressive = info.videoStreams.orEmpty(),
-                adaptive = info.videoOnlyStreams.orEmpty(),
-                preferVideoOnly = audioOptions.size > 1,
-                hasAudio = audioOptions.isNotEmpty()
-            )
-            val related = mapInfoItems(info.relatedItems.orEmpty()).videos
-
-            val resolvedChannelAvatar = bestImageUrl(info.uploaderAvatars)
-            ChannelAvatarCache.put(info.uploaderUrl.orEmpty(), resolvedChannelAvatar)
-            val descriptionText = TextCleaner.cleanDescription(info.description?.content.orEmpty())
-            val chapters = extractChapters(
-                rawSegments = info.streamSegments.orEmpty().mapNotNull { seg ->
-                    val startMs = seg.startTimeSeconds.toLong().coerceAtLeast(0L) * 1000L
-                    val title = seg.title.orEmpty().trim()
-                    if (title.isBlank()) null else VideoChapter(title = title, startMs = startMs)
-                },
-                description = descriptionText,
-                durationSeconds = info.duration
+        fun hasPlayableStreams(d: VideoDetails?): Boolean = d != null && (
+            d.videoStreams.any { it.url.isNotBlank() } ||
+                d.audioStreams.any { it.url.isNotBlank() } ||
+                !d.hlsUrl.isNullOrBlank() ||
+                !d.dashMpdUrl.isNullOrBlank()
             )
 
-            VideoDetails(
-                url = info.url.ifBlank { normalizedUrl },
-                title = info.name.orEmpty(),
-                channelName = info.uploaderName.orEmpty(),
-                channelUrl = info.uploaderUrl.orEmpty(),
-                channelAvatarUrl = resolvedChannelAvatar,
-                subscriberCount = info.uploaderSubscriberCount,
-                viewCount = info.viewCount,
-                likeCount = info.likeCount,
-                uploadDate = info.textualUploadDate.orEmpty(),
-                description = descriptionText,
-                thumbnailUrl = bestImageUrl(info.thumbnails),
-                durationSeconds = info.duration,
-                isLive = isLive,
-                hlsUrl = info.hlsUrl?.takeIf { it.isNotBlank() },
-                dashMpdUrl = info.dashMpdUrl?.takeIf { it.isNotBlank() },
-                videoStreams = combinedVideoOptions,
-                audioStreams = audioOptions,
-                relatedVideos = related,
-                chapters = chapters,
-                extractedClient = "NEWPIPE"
+        fun mergeMeta(streamDetails: VideoDetails, metaDetails: VideoDetails?): VideoDetails {
+            if (metaDetails == null) return streamDetails
+            return streamDetails.copy(
+                channelAvatarUrl = streamDetails.channelAvatarUrl.ifBlank { metaDetails.channelAvatarUrl },
+                relatedVideos = metaDetails.relatedVideos.ifEmpty { streamDetails.relatedVideos },
+                description = streamDetails.description.ifBlank { metaDetails.description },
+                chapters = metaDetails.chapters.ifEmpty { streamDetails.chapters },
+                subscriberCount = maxOf(streamDetails.subscriberCount, metaDetails.subscriberCount),
+                likeCount = maxOf(streamDetails.likeCount, metaDetails.likeCount)
             )
-        }.getOrNull()
+        }
 
-        val hasPlayable = newPipeDetails != null && (
-            newPipeDetails.videoStreams.any { it.url.isNotBlank() } ||
-                newPipeDetails.audioStreams.any { it.url.isNotBlank() } ||
-                !newPipeDetails.hlsUrl.isNullOrBlank() ||
-                !newPipeDetails.dashMpdUrl.isNullOrBlank()
-            )
-        if (hasPlayable) return@withContext newPipeDetails!!
+        val (newPipeDetails, newPipeErr) = extractViaNewPipe(useAuth = false)
+        if (hasPlayableStreams(newPipeDetails)) return@withContext newPipeDetails!!
+        clientErrors += "NP: ${newPipeErr ?: "no playable streams"}"
 
-        // Multi-client self-healing fallback: ANDROID_VR → IOS
+        // Multi-client self-healing fallback: ANDROID_VR → IOS → ANDROID → signed-in WEB/MWEB/TVHTML5 → NEWPIPE_AUTH
         if (!videoId.isNullOrBlank()) {
-            val vrDetails = runCatching {
-                fetchVideoDetailsViaInnertube(videoId, normalizedUrl, "ANDROID_VR")
-            }.getOrNull()
-            if (vrDetails != null) {
-                return@withContext if (newPipeDetails != null) {
-                    vrDetails.copy(
-                        channelAvatarUrl = vrDetails.channelAvatarUrl.ifBlank { newPipeDetails.channelAvatarUrl },
-                        relatedVideos = newPipeDetails.relatedVideos.ifEmpty { vrDetails.relatedVideos },
-                        description = vrDetails.description.ifBlank { newPipeDetails.description },
-                        chapters = newPipeDetails.chapters.ifEmpty { vrDetails.chapters },
-                        subscriberCount = maxOf(vrDetails.subscriberCount, newPipeDetails.subscriberCount),
-                        likeCount = maxOf(vrDetails.likeCount, newPipeDetails.likeCount)
-                    )
-                } else {
-                    vrDetails
+            for (client in listOf("ANDROID_VR", "IOS", "ANDROID")) {
+                val res = fetchVideoDetailsViaInnertube(videoId, normalizedUrl, client, emptyMap())
+                if (res.details != null && hasPlayableStreams(res.details)) {
+                    return@withContext mergeMeta(res.details, newPipeDetails)
                 }
+                val shortName = if (client == "ANDROID_VR") "VR" else client
+                clientErrors += "$shortName: ${res.error ?: "no streams"}"
             }
-            val iosDetails = runCatching {
-                fetchVideoDetailsViaInnertube(videoId, normalizedUrl, "IOS")
-            }.getOrNull()
-            if (iosDetails != null) {
-                return@withContext if (newPipeDetails != null) {
-                    iosDetails.copy(
-                        channelAvatarUrl = iosDetails.channelAvatarUrl.ifBlank { newPipeDetails.channelAvatarUrl },
-                        relatedVideos = newPipeDetails.relatedVideos.ifEmpty { iosDetails.relatedVideos },
-                        description = iosDetails.description.ifBlank { newPipeDetails.description },
-                        chapters = newPipeDetails.chapters.ifEmpty { iosDetails.chapters },
-                        subscriberCount = maxOf(iosDetails.subscriberCount, newPipeDetails.subscriberCount),
-                        likeCount = maxOf(iosDetails.likeCount, newPipeDetails.likeCount)
-                    )
-                } else {
-                    iosDetails
+
+            val authHeaders = getAuthHeaders()
+            if (authHeaders.isNotEmpty()) {
+                for (client in listOf("WEB", "MWEB", "TVHTML5")) {
+                    val res = fetchVideoDetailsViaInnertube(videoId, normalizedUrl, client, authHeaders)
+                    if (res.details != null && hasPlayableStreams(res.details)) {
+                        return@withContext mergeMeta(res.details, newPipeDetails)
+                    }
+                    clientErrors += "${client}_AUTH: ${res.error ?: "no streams"}"
                 }
+
+                val (authNpDetails, authNpErr) = extractViaNewPipe(useAuth = true)
+                if (hasPlayableStreams(authNpDetails)) return@withContext authNpDetails!!
+                clientErrors += "NP_AUTH: ${authNpErr ?: "no streams"}"
+            } else {
+                clientErrors += "AUTH: no saved login cookies"
             }
+        } else {
+            clientErrors += "invalid videoId"
         }
 
-        error("Unable to extract playable YouTube stream from all clients")
+        error("Unable to load stream (${clientErrors.joinToString(" | ")})")
     }
 
     private fun fetchVideoDetailsViaInnertube(
         videoId: String,
         watchUrl: String,
-        clientName: String
-    ): VideoDetails? {
-        val isIos = clientName.equals("IOS", ignoreCase = true)
-        val ua = if (isIos) {
-            "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+        clientName: String,
+        authHeaders: Map<String, String> = emptyMap()
+    ): InnertubeAttemptResult {
+        val upper = clientName.uppercase()
+        val hasAuth = authHeaders.isNotEmpty()
+        val (liveApiKey, liveWebVersion) = if (upper == "WEB" || upper == "MWEB" || upper == "TVHTML5") {
+            getWebClientConfig()
         } else {
-            "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+            null to "2.20250320.01.00"
         }
+
+        val origin: String
+        val ua: String
+        val clientHeaderName: String
+        val clientVersion: String
         val clientObj = JSONObject()
-            .put("clientName", if (isIos) "IOS" else "ANDROID_VR")
-            .put("clientVersion", if (isIos) "20.10.4" else "1.61.48")
             .put("hl", "en")
             .put("gl", currentRegionCode)
-        if (isIos) {
-            clientObj.put("deviceMake", "Apple")
-                .put("deviceModel", "iPhone16,2")
-                .put("osName", "iPhone")
-                .put("osVersion", "18.3.2.22D82")
-        } else {
-            clientObj.put("androidSdkVersion", 32)
+
+        when (upper) {
+            "IOS" -> {
+                origin = "https://www.youtube.com"
+                clientVersion = "20.10.4"
+                ua = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+                clientHeaderName = "5"
+                clientObj.put("clientName", "IOS")
+                    .put("clientVersion", clientVersion)
+                    .put("deviceMake", "Apple")
+                    .put("deviceModel", "iPhone16,2")
+                    .put("osName", "iPhone")
+                    .put("osVersion", "18.3.2.22D82")
+            }
+            "ANDROID" -> {
+                origin = "https://www.youtube.com"
+                clientVersion = "20.10.38"
+                ua = "com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US) gzip"
+                clientHeaderName = "3"
+                clientObj.put("clientName", "ANDROID")
+                    .put("clientVersion", clientVersion)
+                    .put("androidSdkVersion", 34)
+            }
+            "MWEB" -> {
+                origin = "https://m.youtube.com"
+                clientVersion = "2.20250320.01.00"
+                ua = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
+                clientHeaderName = "2"
+                clientObj.put("clientName", "MWEB")
+                    .put("clientVersion", clientVersion)
+            }
+            "TVHTML5" -> {
+                origin = "https://www.youtube.com"
+                clientVersion = "7.20250319.10.00"
+                ua = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
+                clientHeaderName = "7"
+                clientObj.put("clientName", "TVHTML5")
+                    .put("clientVersion", clientVersion)
+            }
+            "WEB" -> {
+                origin = "https://www.youtube.com"
+                clientVersion = liveWebVersion
+                ua = OkHttpDownloader.DEFAULT_USER_AGENT
+                clientHeaderName = "1"
+                clientObj.put("clientName", "WEB")
+                    .put("clientVersion", clientVersion)
+            }
+            else -> {
+                origin = "https://www.youtube.com"
+                clientVersion = "1.61.48"
+                ua = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+                clientHeaderName = "28"
+                clientObj.put("clientName", "ANDROID_VR")
+                    .put("clientVersion", clientVersion)
+                    .put("androidSdkVersion", 32)
+            }
         }
+
         val body = JSONObject()
             .put("videoId", videoId)
             .put("contentCheckOk", true)
             .put("racyCheckOk", true)
             .put("context", JSONObject().put("client", clientObj))
 
-        val req = Request.Builder()
-            .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+        val endpointUrl = if (!liveApiKey.isNullOrBlank()) {
+            "$origin/youtubei/v1/player?key=$liveApiKey&prettyPrint=false"
+        } else {
+            "$origin/youtubei/v1/player?prettyPrint=false"
+        }
+
+        val reqBuilder = Request.Builder()
+            .url(endpointUrl)
             .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .header("User-Agent", ua)
             .header("Content-Type", "application/json")
-            .header("X-YouTube-Client-Name", if (isIos) "5" else "28")
-            .header("X-YouTube-Client-Version", if (isIos) "20.10.4" else "1.61.48")
-            .build()
+            .header("X-YouTube-Client-Name", clientHeaderName)
+            .header("X-YouTube-Client-Version", clientVersion)
 
-        val json = HttpClientProvider.sharedClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return null
-            val text = resp.body?.string().orEmpty()
-            if (text.isBlank()) null else JSONObject(text)
-        } ?: return null
-
-        val playabilityStatus = json.optJSONObject("playabilityStatus")?.optString("status").orEmpty()
-        if (playabilityStatus.isNotBlank() && !playabilityStatus.equals("OK", ignoreCase = true)) {
-            return null
+        if (upper == "WEB" || upper == "MWEB" || upper == "TVHTML5") {
+            val authOrigin = "https://www.youtube.com"
+            reqBuilder.header("Origin", authOrigin)
+                .header("Referer", "$origin/watch?v=$videoId")
+                .header("X-Origin", authOrigin)
+            if (hasAuth) {
+                authHeaders.forEach { (k, v) ->
+                    if (v.isNotBlank()) reqBuilder.header(k, v)
+                }
+            }
         }
 
-        val streamingData = json.optJSONObject("streamingData") ?: return null
+        val json = try {
+            HttpClientProvider.sharedClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return InnertubeAttemptResult(error = "HTTP ${resp.code}")
+                }
+                val text = resp.body.string()
+                if (text.isBlank()) {
+                    return InnertubeAttemptResult(error = "empty body")
+                }
+                JSONObject(text)
+            }
+        } catch (t: Throwable) {
+            return InnertubeAttemptResult(error = summarizeExtractionError(t))
+        }
+
+        val playabilityObj = json.optJSONObject("playabilityStatus")
+        val playabilityStatus = playabilityObj?.optString("status").orEmpty()
+        if (playabilityStatus.isNotBlank() && !playabilityStatus.equals("OK", ignoreCase = true)) {
+            val reason = playabilityObj?.optString("reason").orEmpty().trim().take(60)
+            val errLabel = if (reason.isNotBlank()) "$playabilityStatus: $reason" else playabilityStatus
+            return InnertubeAttemptResult(error = errLabel)
+        }
+
+        val streamingData = json.optJSONObject("streamingData")
+            ?: return InnertubeAttemptResult(error = "no streamingData")
         val videoRaw = mutableListOf<VideoStreamOption>()
         val audioRaw = mutableListOf<AudioStreamOption>()
+        var cipherCount = 0
 
         fun parseFmt(f: JSONObject, isVideoOnly: Boolean) {
             val url = f.optString("url")
-            if (url.isBlank()) return
+            if (url.isBlank()) {
+                if (f.has("signatureCipher") || f.has("cipher")) cipherCount++
+                return
+            }
             val itag = f.optInt("itag", 0)
             val mime = f.optString("mimeType")
             val codecs = Regex("""codecs="([^"]+)"""").find(mime)?.groupValues?.getOrNull(1).orEmpty()
@@ -586,7 +770,9 @@ class YoutubeRepository(
         val hlsUrl = streamingData.optString("hlsManifestUrl").takeIf { it.isNotBlank() }
         val dashUrl = streamingData.optString("dashManifestUrl").takeIf { it.isNotBlank() }
         if (videoRaw.isEmpty() && audioRaw.isEmpty() && hlsUrl == null && dashUrl == null) {
-            return null
+            return InnertubeAttemptResult(
+                error = if (cipherCount > 0) "cipher-only ($cipherCount)" else "no direct urls"
+            )
         }
 
         val sortedAudio = audioRaw
@@ -631,33 +817,40 @@ class YoutubeRepository(
             ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
         val avatar = if (channelUrl.isNotBlank()) ChannelAvatarCache.get(channelUrl) else ""
 
+        val labelClient = if (hasAuth && (upper == "WEB" || upper == "MWEB" || upper == "TVHTML5")) {
+            "${upper}_AUTH"
+        } else {
+            upper
+        }
         val cleanShortDesc = TextCleaner.cleanDescription(details?.optString("shortDescription").orEmpty())
-        return VideoDetails(
-            url = watchUrl,
-            title = details?.optString("title").orEmpty(),
-            channelName = details?.optString("author").orEmpty(),
-            channelUrl = channelUrl,
-            channelAvatarUrl = avatar,
-            subscriberCount = -1L,
-            viewCount = details?.optString("viewCount")?.toLongOrNull() ?: -1L,
-            likeCount = -1L,
-            uploadDate = "",
-            description = cleanShortDesc,
-            thumbnailUrl = thumb,
-            durationSeconds = details?.optString("lengthSeconds")?.toLongOrNull() ?: 0L,
-            isLive = details?.optBoolean("isLiveContent") == true &&
-                (details.optString("lengthSeconds").toLongOrNull() ?: 0L) == 0L,
-            hlsUrl = hlsUrl,
-            dashMpdUrl = dashUrl,
-            videoStreams = sortedVideo,
-            audioStreams = sortedAudio,
-            relatedVideos = emptyList(),
-            chapters = extractChapters(
-                rawSegments = emptyList(),
+        return InnertubeAttemptResult(
+            details = VideoDetails(
+                url = watchUrl,
+                title = details?.optString("title").orEmpty(),
+                channelName = details?.optString("author").orEmpty(),
+                channelUrl = channelUrl,
+                channelAvatarUrl = avatar,
+                subscriberCount = -1L,
+                viewCount = details?.optString("viewCount")?.toLongOrNull() ?: -1L,
+                likeCount = -1L,
+                uploadDate = "",
                 description = cleanShortDesc,
-                durationSeconds = details?.optString("lengthSeconds")?.toLongOrNull() ?: 0L
-            ),
-            extractedClient = if (isIos) "IOS" else "ANDROID_VR"
+                thumbnailUrl = thumb,
+                durationSeconds = details?.optString("lengthSeconds")?.toLongOrNull() ?: 0L,
+                isLive = details?.optBoolean("isLiveContent") == true &&
+                    (details.optString("lengthSeconds").toLongOrNull() ?: 0L) == 0L,
+                hlsUrl = hlsUrl,
+                dashMpdUrl = dashUrl,
+                videoStreams = sortedVideo,
+                audioStreams = sortedAudio,
+                relatedVideos = emptyList(),
+                chapters = extractChapters(
+                    rawSegments = emptyList(),
+                    description = cleanShortDesc,
+                    durationSeconds = details?.optString("lengthSeconds")?.toLongOrNull() ?: 0L
+                ),
+                extractedClient = labelClient
+            )
         )
     }
 
@@ -952,9 +1145,8 @@ class YoutubeRepository(
             val videoId = VideoCode.extractAnyVideoId(normalizedUrl)
                 ?: VideoCode.extractAnyVideoId(videoUrl)
                 ?: return@withContext emptyList()
-            val iosDetails = runCatching {
-                fetchVideoDetailsViaInnertube(videoId, normalizedUrl, "IOS")
-            }.getOrNull() ?: return@withContext emptyList()
+            val iosDetails = fetchVideoDetailsViaInnertube(videoId, normalizedUrl, "IOS").details
+                ?: return@withContext emptyList()
             iosDetails.videoStreams.filter { it.isHdr && it.url.isNotBlank() }
         }
 

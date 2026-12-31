@@ -77,12 +77,19 @@ class GlassTubeApplication : Application() {
             }
         }
         database = GlassTubeDatabase.getInstance(this)
-        youtubeRepository = YoutubeRepository().apply { ensureInitialized() }
+        youtubeWebRepository = YouTubeWebRepository(this)
+        youtubeRepository = YoutubeRepository(
+            authHeadersProvider = { youtubeWebRepository.buildAuthHeadersForYoutube() },
+            webConfigProvider = { youtubeWebRepository.ensureWebConfigForPlayer() }
+        ).apply { ensureInitialized() }
         recommendationEngine = RecommendationEngine(this)
         playbackGuardian = PlaybackGuardian(this)
-        shortsRepository = ShortsRepository(this, youtubeRepository)
+        shortsRepository = ShortsRepository(
+            context = this,
+            youtubeRepository = youtubeRepository,
+            authHeadersProvider = { youtubeWebRepository.buildAuthHeadersForYoutube() }
+        )
         accountRepository = AccountRepository(this)
-        youtubeWebRepository = YouTubeWebRepository(this)
         appSettingsRepository = AppSettingsRepository(this)
         runCatching {
             val initialRegion = appSettingsRepository.state.value.contentRegionCode
