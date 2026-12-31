@@ -31,6 +31,7 @@ import com.glasstube.app.data.local.AppSettingsState
 import com.glasstube.app.data.local.DownloadEntity
 import com.glasstube.app.data.local.PlaylistEntity
 import com.glasstube.app.util.AppCacheManager
+import com.glasstube.app.util.VideoCode
 import com.glasstube.app.data.local.PlaylistItemEntity
 import com.glasstube.app.data.local.SearchHistoryEntity
 import com.glasstube.app.data.local.SubscriptionEntity
@@ -1359,7 +1360,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         suggestionsJob?.cancel()
         val trimmed = query.trim()
-        if (trimmed.isEmpty()) {
+        if (trimmed.isEmpty() || VideoCode.isValidCode(trimmed)) {
             _searchState.update { it.copy(suggestions = emptyList()) }
             return
         }
@@ -1462,6 +1463,69 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return
         suggestionsJob?.cancel()
+        val decodedCodeUrl = VideoCode.decodeToWatchUrl(trimmed)
+        if (decodedCodeUrl != null) {
+            val normalizedCode = VideoCode.normalizeDisplayCode(trimmed) ?: trimmed.uppercase()
+            viewModelScope.launch {
+                database.searchHistoryDao().upsert(SearchHistoryEntity(query = normalizedCode))
+                _searchState.update {
+                    it.copy(
+                        isOpen = true,
+                        query = normalizedCode,
+                        activeQuery = normalizedCode,
+                        continuationQuery = null,
+                        triedContinuationQueries = setOf(normalizedCode.lowercase()),
+                        suggestions = emptyList(),
+                        isLoading = true,
+                        errorMessage = null,
+                        rawVideos = emptyList(),
+                        rawShorts = emptyList(),
+                        rawChannels = emptyList(),
+                        videos = emptyList(),
+                        shorts = emptyList(),
+                        channels = emptyList(),
+                        nextPage = null
+                    )
+                }
+                runCatching {
+                    repository.fetchVideoDetails(decodedCodeUrl)
+                }.onSuccess { details ->
+                    val matched = VideoItem(
+                        url = details.url,
+                        title = details.title,
+                        channelName = details.channelName,
+                        channelUrl = details.channelUrl,
+                        thumbnailUrl = details.thumbnailUrl,
+                        channelAvatarUrl = details.channelAvatarUrl,
+                        durationSeconds = details.durationSeconds,
+                        viewCount = details.viewCount,
+                        uploadedText = details.uploadDate,
+                        isLive = details.isLive
+                    )
+                    _searchState.update { current ->
+                        current.copy(
+                            rawVideos = listOf(matched),
+                            rawShorts = emptyList(),
+                            rawChannels = emptyList(),
+                            videos = listOf(matched),
+                            shorts = emptyList(),
+                            channels = emptyList(),
+                            nextPage = null,
+                            isLoading = false,
+                            errorMessage = null
+                        )
+                    }
+                }.onFailure {
+                    _searchState.update { current ->
+                        current.copy(
+                            isLoading = false,
+                            errorMessage = "No playable video found for code $normalizedCode"
+                        )
+                    }
+                }
+            }
+            return
+        }
         val typeFilter = _searchState.value.typeFilter
 
         viewModelScope.launch {
@@ -1515,6 +1579,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun loadMoreSearch() {
         val state = _searchState.value
         val baseQuery = state.activeQuery ?: return
+        if (VideoCode.isValidCode(baseQuery)) return
         if (state.isLoading || state.isLoadingMore) return
 
         viewModelScope.launch {

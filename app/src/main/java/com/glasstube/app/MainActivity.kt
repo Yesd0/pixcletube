@@ -166,6 +166,7 @@ import com.glasstube.app.ui.theme.AmbientMonochromeBackdrop
 import com.glasstube.app.ui.theme.GlassTubeTheme
 import com.glasstube.app.ui.theme.MonochromeColors
 import com.glasstube.app.util.CrashGuard
+import com.glasstube.app.util.VideoCode
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -386,14 +387,20 @@ private fun GlassTubeRoot(
     }
 
     val launchShareIntent: (String, String) -> Unit = { title, url ->
+        val codeLine = VideoCode.fromVideoUrl(url)?.let { "\nCode: $it" }.orEmpty()
         val shareIntent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_SUBJECT, title)
-            putExtra(Intent.EXTRA_TEXT, "$title\n$url")
+            putExtra(Intent.EXTRA_TEXT, "$title$codeLine\n$url")
         }
         runCatching {
             context.startActivity(Intent.createChooser(shareIntent, "Share video"))
         }
+    }
+    val copyVideoCodeToClipboard: (String) -> Unit = { code ->
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("PixcleTube Video Code", code))
+        viewModel.showToast("Copied $code")
     }
     var showStartupSplash by rememberSaveable { mutableStateOf(true) }
     var lastCrashReport by remember { mutableStateOf(CrashGuard.readLastCrash(context)) }
@@ -860,7 +867,8 @@ private fun GlassTubeRoot(
                             isLive = details.isLive
                         )
                     )
-                }
+                },
+                onToast = viewModel::showToast
             )
         }
 
@@ -930,6 +938,7 @@ private fun GlassTubeRoot(
                     onToggleWatchLater = { viewModel.quickToggleWatchLater(targetVideo) },
                     onSaveToPlaylist = { viewModel.openSaveToPlaylist(targetVideo) },
                     onDownload = { viewModel.quickDownloadVideo(targetVideo) },
+                    onCopyCode = copyVideoCodeToClipboard,
                     onShare = {
                         launchShareIntent(targetVideo.title, targetVideo.url)
                         viewModel.recordVideoShared(targetVideo)

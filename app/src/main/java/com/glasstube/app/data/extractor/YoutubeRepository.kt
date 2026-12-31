@@ -1,12 +1,12 @@
 package com.glasstube.app.data.extractor
 
-import android.net.Uri
 import com.glasstube.app.data.local.SearchHistoryEntity
 import com.glasstube.app.data.local.SubscriptionEntity
 import com.glasstube.app.data.local.WatchHistoryEntity
 import com.glasstube.app.shorts.ShortItem
 import com.glasstube.app.shorts.ShortsRepository
 import com.glasstube.app.util.TextCleaner
+import com.glasstube.app.util.VideoCode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -334,8 +334,8 @@ class YoutubeRepository(
     ): VideoDetails = withContext(Dispatchers.IO) {
         ensureInitialized()
         val normalizedUrl = normalizePlayableVideoUrl(videoUrl)
-        val videoId = extractAnyVideoId(normalizedUrl)
-            ?: extractAnyVideoId(videoUrl)
+        val videoId = VideoCode.extractAnyVideoId(normalizedUrl)
+            ?: VideoCode.extractAnyVideoId(videoUrl)
 
         if (forceBackupClient != null && !videoId.isNullOrBlank()) {
             val backup = runCatching {
@@ -1090,26 +1090,5 @@ class YoutubeRepository(
         if ("/shorts/" !in trimmed) return trimmed
         val id = trimmed.substringAfter("/shorts/").substringBefore("?").substringBefore("/")
         return if (id.isNotBlank()) "https://www.youtube.com/watch?v=$id" else trimmed
-    }
-
-    private fun extractAnyVideoId(url: String): String? {
-        val trimmed = url.trim()
-        if (trimmed.isBlank()) return null
-        val idRegex = Regex("""^[A-Za-z0-9_-]{11}$""")
-        if (idRegex.matches(trimmed)) return trimmed
-        val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return null
-        uri.getQueryParameter("v")?.takeIf { idRegex.matches(it) }?.let { return it }
-        val host = uri.host.orEmpty().lowercase()
-        val segments = uri.pathSegments
-        if (host.contains("youtu.be") && segments.isNotEmpty()) {
-            val id = segments.firstOrNull().orEmpty()
-            if (idRegex.matches(id)) return id
-        }
-        val markerIdx = segments.indexOfFirst { it == "shorts" || it == "live" || it == "embed" || it == "v" }
-        if (markerIdx >= 0 && markerIdx + 1 < segments.size) {
-            val id = segments[markerIdx + 1]
-            if (idRegex.matches(id)) return id
-        }
-        return null
     }
 }
