@@ -96,6 +96,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
@@ -113,6 +114,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -125,6 +127,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -1016,7 +1019,7 @@ private enum class DockIconType {
     PROFILE
 }
 
-private val DockWidthSpringEasing = CubicBezierEasing(0.22f, 1.12f, 0.36f, 1f)
+private val DockWidthSpringEasing = CubicBezierEasing(0.30f, 1.25f, 0.50f, 1f)
 private val DockGradient = Brush.verticalGradient(
     colors = listOf(Color(0xFF1C1C1E), Color(0xFF111113))
 )
@@ -1310,7 +1313,7 @@ private fun MonochromeBottomDock(
                         selected = isSelected,
                         reduceMotion = reduceMotion,
                         onClick = onClick,
-                        modifier = Modifier.weight(animatedWeight)
+                        modifier = Modifier.weight(animatedWeight.coerceAtLeast(0.1f))
                     )
                 }
             }
@@ -1342,8 +1345,14 @@ private fun MonochromeDockTab(
     )
     val scale by animateFloatAsState(
         targetValue = if (pressed) 0.93f else 1f,
-        animationSpec = if (reduceMotion) snap() else tween(durationMillis = 120),
+        animationSpec = if (reduceMotion) snap() else tween(durationMillis = 150),
         label = "dockScale_$label"
+    )
+    // Matches mono-dock.html: span { max-width: 0; opacity: 0; transition: .35s } -> .on span { max-width: 70px; opacity: 1; margin-left: 8px }
+    val labelProgress by animateFloatAsState(
+        targetValue = if (selected) 1f else 0f,
+        animationSpec = if (reduceMotion) snap() else tween(durationMillis = 350, easing = FastOutSlowInEasing),
+        label = "dockLabel_$label"
     )
 
     val tabShape = remember { RoundedCornerShape(30.dp) }
@@ -1370,17 +1379,26 @@ private fun MonochromeDockTab(
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
-            modifier = Modifier.padding(horizontal = if (selected) 12.dp else 0.dp)
+            horizontalArrangement = Arrangement.Center
         ) {
             DockOutlineIcon(
                 iconType = iconType,
                 color = contentColor
             )
-            AnimatedVisibility(
-                visible = selected,
-                enter = if (reduceMotion) fadeIn(snap()) else fadeIn(tween(durationMillis = 300)),
-                exit = if (reduceMotion) fadeOut(snap()) else fadeOut(tween(durationMillis = 300))
+            Box(
+                modifier = Modifier
+                    .clipToBounds()
+                    .layout { measurable, constraints ->
+                        val maxPx = 78.dp.roundToPx()
+                        val placeable = measurable.measure(
+                            constraints.copy(minWidth = 0, maxWidth = maxPx)
+                        )
+                        val revealW = (placeable.width * labelProgress).roundToInt().coerceAtLeast(0)
+                        layout(revealW, placeable.height) {
+                            placeable.placeRelative(0, 0)
+                        }
+                    }
+                    .graphicsLayer { alpha = labelProgress.coerceIn(0f, 1f) }
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Spacer(modifier = Modifier.width(8.dp))
@@ -1406,90 +1424,79 @@ private fun DockOutlineIcon(
     iconType: DockIconType,
     color: Color
 ) {
+    // Exact 24x24 SVG paths from mono-dock.html with uniform 1.8.dp round stroke
     Canvas(modifier = Modifier.size(24.dp)) {
+        val sx = size.width / 24f
+        val sy = size.height / 24f
         val strokePx = 1.8.dp.toPx()
         val s = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
-        val w = size.width
-        val h = size.height
 
         when (iconType) {
             DockIconType.HOME -> {
+                // <path d="m3 11 9-7 9 7v9h-6v-6H9v6H3z"/>
                 val house = Path().apply {
-                    moveTo(w * 0.14f, h * 0.44f)
-                    lineTo(w * 0.50f, h * 0.14f)
-                    lineTo(w * 0.86f, h * 0.44f)
-                    lineTo(w * 0.86f, h * 0.84f)
-                    quadraticTo(w * 0.86f, h * 0.89f, w * 0.80f, h * 0.89f)
-                    lineTo(w * 0.62f, h * 0.89f)
-                    lineTo(w * 0.62f, h * 0.62f)
-                    lineTo(w * 0.38f, h * 0.62f)
-                    lineTo(w * 0.38f, h * 0.89f)
-                    lineTo(w * 0.20f, h * 0.89f)
-                    quadraticTo(w * 0.14f, h * 0.89f, w * 0.14f, h * 0.84f)
+                    moveTo(3f * sx, 11f * sy)
+                    lineTo(12f * sx, 4f * sy)
+                    lineTo(21f * sx, 11f * sy)
+                    lineTo(21f * sx, 20f * sy)
+                    lineTo(15f * sx, 20f * sy)
+                    lineTo(15f * sx, 14f * sy)
+                    lineTo(9f * sx, 14f * sy)
+                    lineTo(9f * sx, 20f * sy)
+                    lineTo(3f * sx, 20f * sy)
                     close()
                 }
                 drawPath(house, color = color, style = s)
             }
 
             DockIconType.SHORTS -> {
-                val bolt = Path().apply {
-                    moveTo(w * 0.60f, h * 0.14f)
-                    lineTo(w * 0.26f, h * 0.34f)
-                    quadraticTo(w * 0.18f, h * 0.40f, w * 0.24f, h * 0.48f)
-                    lineTo(w * 0.36f, h * 0.54f)
-                    lineTo(w * 0.24f, h * 0.62f)
-                    quadraticTo(w * 0.18f, h * 0.72f, w * 0.28f, h * 0.78f)
-                    lineTo(w * 0.42f, h * 0.86f)
-                    quadraticTo(w * 0.48f, h * 0.89f, w * 0.54f, h * 0.84f)
-                    lineTo(w * 0.76f, h * 0.68f)
-                    quadraticTo(w * 0.84f, h * 0.60f, w * 0.76f, h * 0.52f)
-                    lineTo(w * 0.64f, h * 0.46f)
-                    lineTo(w * 0.76f, h * 0.38f)
-                    quadraticTo(w * 0.82f, h * 0.28f, w * 0.72f, h * 0.20f)
-                    lineTo(w * 0.66f, h * 0.16f)
-                    quadraticTo(w * 0.63f, h * 0.13f, w * 0.60f, h * 0.14f)
-                    close()
-                }
-                drawPath(bolt, color = color, style = s)
+                // <rect x="6" y="3" width="12" height="18" rx="4"/><path d="m10 9 5 3-5 3z"/>
+                drawRoundRect(
+                    color = color,
+                    topLeft = Offset(6f * sx, 3f * sy),
+                    size = Size(12f * sx, 18f * sy),
+                    cornerRadius = CornerRadius(4f * sx, 4f * sy),
+                    style = s
+                )
                 val play = Path().apply {
-                    moveTo(w * 0.44f, h * 0.41f)
-                    lineTo(w * 0.44f, h * 0.59f)
-                    lineTo(w * 0.59f, h * 0.50f)
+                    moveTo(10f * sx, 9f * sy)
+                    lineTo(15f * sx, 12f * sy)
+                    lineTo(10f * sx, 15f * sy)
                     close()
                 }
                 drawPath(play, color = color, style = s)
             }
 
             DockIconType.SUBS -> {
-                drawLine(color, Offset(w * 0.28f, h * 0.17f), Offset(w * 0.72f, h * 0.17f), strokeWidth = strokePx, cap = StrokeCap.Round)
-                drawLine(color, Offset(w * 0.20f, h * 0.30f), Offset(w * 0.80f, h * 0.30f), strokeWidth = strokePx, cap = StrokeCap.Round)
+                // <rect x="3" y="8" width="18" height="12" rx="3"/><path d="M6 4h12M11 11l4 3-4 3z"/>
+                drawLine(color, Offset(6f * sx, 4f * sy), Offset(18f * sx, 4f * sy), strokeWidth = strokePx, cap = StrokeCap.Round)
                 drawRoundRect(
                     color = color,
-                    topLeft = Offset(w * 0.12f, h * 0.42f),
-                    size = Size(w * 0.76f, h * 0.44f),
-                    cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx()),
+                    topLeft = Offset(3f * sx, 8f * sy),
+                    size = Size(18f * sx, 12f * sy),
+                    cornerRadius = CornerRadius(3f * sx, 3f * sy),
                     style = s
                 )
                 val play = Path().apply {
-                    moveTo(w * 0.43f, h * 0.55f)
-                    lineTo(w * 0.43f, h * 0.73f)
-                    lineTo(w * 0.59f, h * 0.64f)
+                    moveTo(11f * sx, 11f * sy)
+                    lineTo(15f * sx, 14f * sy)
+                    lineTo(11f * sx, 17f * sy)
                     close()
                 }
                 drawPath(play, color = color, style = s)
             }
 
             DockIconType.PROFILE -> {
+                // <circle cx="12" cy="8" r="4"/><path d="M4 21c1-5 15-5 16 0"/>
                 drawCircle(
                     color = color,
-                    radius = w * 0.17f,
-                    center = Offset(w * 0.50f, h * 0.33f),
+                    radius = 4f * sx,
+                    center = Offset(12f * sx, 8f * sy),
                     style = s
                 )
                 val shoulders = Path().apply {
-                    moveTo(w * 0.18f, h * 0.84f)
-                    quadraticTo(w * 0.18f, h * 0.59f, w * 0.50f, h * 0.59f)
-                    quadraticTo(w * 0.82f, h * 0.59f, w * 0.82f, h * 0.84f)
+                    moveTo(4f * sx, 21f * sy)
+                    cubicTo(5f * sx, 16f * sy, 19f * sx, 16f * sy, 20f * sx, 21f * sy)
                 }
                 drawPath(shoulders, color = color, style = s)
             }
