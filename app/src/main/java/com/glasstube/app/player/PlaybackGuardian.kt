@@ -75,11 +75,16 @@ class PlaybackGuardian(context: Context) {
     private fun registerNetworkCallback() {
         val manager = cm ?: return
         runCatching {
-            val request = NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
-            manager.registerNetworkCallback(request, networkCallback)
+            manager.registerDefaultNetworkCallback(networkCallback)
             callbackRegistered = true
+        }.onFailure {
+            runCatching {
+                val request = NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build()
+                manager.registerNetworkCallback(request, networkCallback)
+                callbackRegistered = true
+            }
         }
     }
 

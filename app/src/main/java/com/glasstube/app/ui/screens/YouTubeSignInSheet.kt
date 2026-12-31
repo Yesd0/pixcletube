@@ -123,7 +123,9 @@ fun YouTubeSignInSheet(
     fun tryAutoComplete(url: String?, view: WebView? = webViewRef): Boolean {
         if (capturedLocally || isConnecting) return true
         val rawUrl = url.orEmpty()
-        val host = runCatching { android.net.Uri.parse(rawUrl).host }.getOrNull().orEmpty().lowercase()
+        val parsedUri = runCatching { android.net.Uri.parse(rawUrl) }.getOrNull()
+        val host = parsedUri?.host.orEmpty().lowercase()
+        val path = parsedUri?.path.orEmpty().lowercase()
         if (!host.endsWith("youtube.com")) return false
 
         if (mode == YouTubeWebSheetMode.CHANNEL_SWITCHER) {
@@ -131,17 +133,15 @@ fun YouTubeSignInSheet(
             if (rawUrl.contains("channel_switcher") || rawUrl.contains("signin")) {
                 return false
             }
-            if (!leftSwitcherOnce && (rawUrl.contains("m.youtube.com") || rawUrl == "https://www.youtube.com/")) {
+            if (!leftSwitcherOnce && (host == "m.youtube.com" || path.isBlank() || path == "/")) {
                 leftSwitcherOnce = true
             }
             if (!leftSwitcherOnce) return false
         }
 
-        // Hide the WebView immediately on any redirect to youtube.com so the web homepage never flashes
-        isHidingYouTubeFlash = true
-
         val cookies = collectMergedYouTubeCookies()
         if (hasAuthenticatedSession(cookies)) {
+            isHidingYouTubeFlash = true
             capturedLocally = true
             CookieManager.getInstance().flush()
             view?.stopLoading()
@@ -315,7 +315,7 @@ fun YouTubeSignInSheet(
                                         }
                                         if (!isAllowedInteractivePage(target)) {
                                             val host = runCatching { android.net.Uri.parse(target).host }.getOrNull().orEmpty().lowercase()
-                                            if (host.endsWith("youtube.com")) {
+                                            if (host.endsWith("youtube.com") && hasAuthenticatedSession(collectMergedYouTubeCookies())) {
                                                 isHidingYouTubeFlash = true
                                             }
                                         }
@@ -329,7 +329,7 @@ fun YouTubeSignInSheet(
                                         if (tryAutoComplete(url, view)) return
                                         if (!isAllowedInteractivePage(url)) {
                                             val host = runCatching { android.net.Uri.parse(url).host }.getOrNull().orEmpty().lowercase()
-                                            if (host.endsWith("youtube.com")) {
+                                            if (host.endsWith("youtube.com") && hasAuthenticatedSession(collectMergedYouTubeCookies())) {
                                                 isHidingYouTubeFlash = true
                                             }
                                         }

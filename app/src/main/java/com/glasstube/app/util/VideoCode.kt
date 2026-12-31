@@ -18,8 +18,9 @@ import android.net.Uri
 object VideoCode {
     private const val B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
     private const val CROCK = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-    private val DASHED_545_REGEX = Regex("""^[A-Za-z0-9]{5}[-\s][A-Za-z0-9]{4}[-\s][A-Za-z0-9]{5}$""")
+    private val DASHED_545_REGEX = Regex("""^[A-Za-z0-9]{5}\s*[-\u2013\u2014]?\s*[A-Za-z0-9]{4}\s*[-\u2013\u2014]?\s*[A-Za-z0-9]{5}$""")
     private val RAW_ID_REGEX = Regex("""^[A-Za-z0-9_-]{11}$""")
+    private val STRIP_SEPARATOR_REGEX = Regex("""[\s\-\u2013\u2014]+""")
     private val MASK = intArrayOf(
         1, 0, 1, 1, 0, 0, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1,
         1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 1, 0, 0, 1,
@@ -32,15 +33,26 @@ object VideoCode {
         val trimmed = url.trim()
         if (trimmed.isBlank()) return null
         if (RAW_ID_REGEX.matches(trimmed)) return trimmed
-        val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return null
-        uri.getQueryParameter("v")?.takeIf { RAW_ID_REGEX.matches(it) }?.let { return it }
+        val withScheme = if ("://" !in trimmed && (trimmed.contains("youtu.be") || trimmed.contains("youtube.com"))) {
+            "https://$trimmed"
+        } else {
+            trimmed
+        }
+        val uri = runCatching { Uri.parse(withScheme) }.getOrNull() ?: return null
+        if (!uri.isHierarchical) return null
+        runCatching { uri.getQueryParameter("v") }.getOrNull()
+            ?.takeIf { RAW_ID_REGEX.matches(it) }
+            ?.let { return it }
         val host = uri.host.orEmpty().lowercase()
-        val segments = uri.pathSegments
+        val segments = uri.pathSegments.orEmpty()
         if (host.contains("youtu.be") && segments.isNotEmpty()) {
             val id = segments.firstOrNull().orEmpty()
             if (RAW_ID_REGEX.matches(id)) return id
         }
-        val markerIdx = segments.indexOfFirst { it == "shorts" || it == "live" || it == "embed" || it == "v" }
+        val markerIdx = segments.indexOfFirst {
+            val s = it.lowercase()
+            s == "shorts" || s == "live" || s == "embed" || s == "v"
+        }
         if (markerIdx >= 0 && markerIdx + 1 < segments.size) {
             val id = segments[markerIdx + 1]
             if (RAW_ID_REGEX.matches(id)) return id
@@ -95,9 +107,7 @@ object VideoCode {
         if (!hasHash && !DASHED_545_REGEX.matches(body)) {
             return null
         }
-        val normalized = body
-            .replace("-", "")
-            .replace(" ", "")
+        val normalized = STRIP_SEPARATOR_REGEX.replace(body, "")
             .uppercase()
             .replace('O', '0')
             .replace('I', '1')

@@ -259,6 +259,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isCreatePlaylistOpen = MutableStateFlow(false)
     private var homeContinuationRound = 0
+    private var searchJob: Job? = null
     val isCreatePlaylistOpen: StateFlow<Boolean> = _isCreatePlaylistOpen.asStateFlow()
 
     private val _cacheSizeBytes = MutableStateFlow(0L)
@@ -1342,6 +1343,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun closeSearch() {
         suggestionsJob?.cancel()
+        searchJob?.cancel()
         _searchState.update { it.copy(isOpen = false) }
     }
 
@@ -1463,33 +1465,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return
         suggestionsJob?.cancel()
+        searchJob?.cancel()
         val decodedCodeUrl = VideoCode.decodeToWatchUrl(trimmed)
         if (decodedCodeUrl != null) {
             val normalizedCode = VideoCode.normalizeDisplayCode(trimmed) ?: trimmed.uppercase()
-            viewModelScope.launch {
-                database.searchHistoryDao().upsert(SearchHistoryEntity(query = normalizedCode))
-                _searchState.update {
-                    it.copy(
-                        isOpen = true,
-                        query = normalizedCode,
-                        activeQuery = normalizedCode,
-                        continuationQuery = null,
-                        triedContinuationQueries = setOf(normalizedCode.lowercase()),
-                        suggestions = emptyList(),
-                        isLoading = true,
-                        errorMessage = null,
-                        rawVideos = emptyList(),
-                        rawShorts = emptyList(),
-                        rawChannels = emptyList(),
-                        videos = emptyList(),
-                        shorts = emptyList(),
-                        channels = emptyList(),
-                        nextPage = null
-                    )
-                }
-                runCatching {
-                    repository.fetchVideoDetails(decodedCodeUrl)
-                }.onSuccess { details ->
+            _searchState.update {
+                it.copy(
+                    isOpen = true,
+                    query = normalizedCode,
+                    activeQuery = normalizedCode,
+                    continuationQuery = null,
+                    triedContinuationQueries = setOf(normalizedCode.lowercase()),
+                    suggestions = emptyList(),
+                    isLoading = true,
+                    errorMessage = null,
+                    rawVideos = emptyList(),
+                    rawShorts = emptyList(),
+                    rawChannels = emptyList(),
+                    videos = emptyList(),
+                    shorts = emptyList(),
+                    channels = emptyList(),
+                    nextPage = null
+                )
+            }
+            searchJob = viewModelScope.launch {
+                runCatching { database.searchHistoryDao().upsert(SearchHistoryEntity(query = normalizedCode)) }
+                val res = runCatching { repository.fetchVideoDetails(decodedCodeUrl) }
+                if (_searchState.value.activeQuery != normalizedCode) return@launch
+                res.onSuccess { details ->
                     val matched = VideoItem(
                         url = details.url,
                         title = details.title,
@@ -1528,32 +1531,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         val typeFilter = _searchState.value.typeFilter
 
-        viewModelScope.launch {
-            database.searchHistoryDao().upsert(SearchHistoryEntity(query = trimmed))
+        _searchState.update {
+            it.copy(
+                isOpen = true,
+                query = trimmed,
+                activeQuery = trimmed,
+                continuationQuery = trimmed,
+                triedContinuationQueries = setOf(trimmed.lowercase()),
+                suggestions = emptyList(),
+                isLoading = true,
+                errorMessage = null,
+                rawVideos = emptyList(),
+                rawShorts = emptyList(),
+                rawChannels = emptyList(),
+                videos = emptyList(),
+                shorts = emptyList(),
+                channels = emptyList(),
+                nextPage = null
+            )
+        }
+        searchJob = viewModelScope.launch {
+            runCatching { database.searchHistoryDao().upsert(SearchHistoryEntity(query = trimmed)) }
             recommendationEngine.recordSearchQuery(trimmed)
             refreshTasteSummary()
-            _searchState.update {
-                it.copy(
-                    isOpen = true,
-                    query = trimmed,
-                    activeQuery = trimmed,
-                    continuationQuery = trimmed,
-                    triedContinuationQueries = setOf(trimmed.lowercase()),
-                    suggestions = emptyList(),
-                    isLoading = true,
-                    errorMessage = null,
-                    rawVideos = emptyList(),
-                    rawShorts = emptyList(),
-                    rawChannels = emptyList(),
-                    videos = emptyList(),
-                    shorts = emptyList(),
-                    channels = emptyList(),
-                    nextPage = null
-                )
-            }
-            runCatching {
-                repository.search(trimmed, null, typeFilter)
-            }.onSuccess { page ->
+            val res = runCatching { repository.search(trimmed, null, typeFilter) }
+            if (_searchState.value.activeQuery != trimmed) return@launch
+            res.onSuccess { page ->
                 _searchState.update { current ->
                     applyFiltersToSearchState(
                         current.copy(
@@ -1656,11 +1659,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearActiveSearchResults() {
+        suggestionsJob?.cancel()
+        searchJob?.cancel()
         _searchState.update {
             it.copy(
                 query = "",
                 activeQuery = null,
                 suggestions = emptyList(),
+                isLoading = false,
+                isLoadingMore = false,
                 rawVideos = emptyList(),
                 rawShorts = emptyList(),
                 rawChannels = emptyList(),
@@ -1901,7 +1908,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 isReplay = page.isReplay
                 _liveChatState.update { current ->
                     val existingIds = current.messages.asSequence().map { m -> m.id }.toHashSet()
-                    val fresh = page.messages.filter { m -> m.id !in existingIds }
+                    val fresh = page.messages.filter { m -> m.id !in existingIds }.distinctBy { it.id }
                     current.copy(
                         isAvailable = true,
                         isLoading = false,

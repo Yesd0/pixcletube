@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.Bundle
 import androidx.core.content.ContextCompat
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
@@ -22,11 +23,13 @@ import com.glasstube.app.data.local.DownloadEntity
 import com.glasstube.app.data.local.WatchHistoryDao
 import com.glasstube.app.data.local.WatchHistoryEntity
 import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -217,10 +220,21 @@ class PlayerManager(
             }
             if (!state.isOffline && details != null) {
                 val codecFam = playbackGuardian.codecFamily(state.selectedQuality, activeIsHls)
+                if (details.isLive && error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+                    val liveItem = buildRemoteMediaItem(
+                        details = details,
+                        quality = state.selectedQuality,
+                        audio = state.selectedAudio,
+                        audioOnly = state.isAudioOnly
+                    )
+                    enqueueInController(liveItem, C.TIME_UNSET)
+                    return
+                }
                 val isHttpOrExpired = error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
                     error.errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND ||
                     error.errorCode == PlaybackException.ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE ||
-                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW
                 val isDecoderError = error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
                     error.errorCode == PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED ||
                     error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
@@ -287,10 +301,10 @@ class PlayerManager(
                             }
                         }
                     } else if (wasInterruptedByNetwork) {
-                        wasInterruptedByNetwork = false
-                        val resumePos = controller?.currentPosition ?: state.positionMs
+                        val resumePos = controller?.currentPosition?.takeIf { it > 0L } ?: state.positionMs
                         val details = state.activeVideo
-                        if (details != null && controller != null) {
+                        if (details != null && controller != null && controller.isConnected) {
+                            wasInterruptedByNetwork = false
                             justRecoveredMessage = "Reconnected • Resuming"
                             _uiState.update {
                                 it.copy(
@@ -305,11 +319,23 @@ class PlayerManager(
                                     audio = state.selectedAudio,
                                     audioOnly = state.isAudioOnly
                                 )
-                                enqueueInController(item, resumePos)
+                                enqueueInController(item, if (details.isLive) C.TIME_UNSET else resumePos)
                             } else {
-                                controller.prepare()
-                                controller.play()
+                                runCatching {
+                                    controller.prepare()
+                                    controller.play()
+                                }.onFailure { ensureConnected() }
                             }
+                        } else if (details == null && !lastAttemptedVideoUrl.isNullOrBlank()) {
+                            wasInterruptedByNetwork = false
+                            val retryUrl = lastAttemptedVideoUrl!!
+                            playVideo(
+                                videoUrl = retryUrl,
+                                audioOnly = state.isAudioOnly,
+                                preferredAudioCode = currentPreferredAudioCode
+                            )
+                        } else if (controller == null || !controller.isConnected) {
+                            ensureConnected()
                         }
                     }
                 }
@@ -442,9 +468,10 @@ class PlayerManager(
                 }
                 streamLoadJob?.cancel()
                 streamLoadJob = scope.launch {
-                    runCatching {
-                        repository.fetchVideoDetails(details.url, forceBackupClient = targetClient)
-                    }.onSuccess { fresh ->
+                    try {
+                        val fresh = repository.fetchVideoDetails(details.url, forceBackupClient = targetClient)
+                        ensureActive()
+                        if (_uiState.value.activeVideo?.url != details.url) return@launch
                         val merged = fresh.copy(
                             channelAvatarUrl = fresh.channelAvatarUrl.ifBlank { details.channelAvatarUrl },
                             relatedVideos = details.relatedVideos.ifEmpty { fresh.relatedVideos },
@@ -454,6 +481,7 @@ class PlayerManager(
                             uploadDate = fresh.uploadDate.ifBlank { details.uploadDate }
                         )
                         activeExtractorClient = merged.extractedClient
+                        triedClients.add(merged.extractedClient)
                         val nextQuality = pickDefaultQuality(merged.videoStreams, "Auto", activeExtractorClient)
                         val nextAudio = AudioTrackPreferences.pickPreferredTrack(
                             merged.audioStreams,
@@ -475,8 +503,10 @@ class PlayerManager(
                                 errorMessage = null
                             )
                         }
-                        enqueueInController(item, resumePos)
-                    }.onFailure { err ->
+                        enqueueInController(item, if (merged.isLive) C.TIME_UNSET else resumePos)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (err: Exception) {
                         val curState = _uiState.value
                         val curDetails = curState.activeVideo ?: details
                         val continued = triggerSmartRecovery(
@@ -535,8 +565,12 @@ class PlayerManager(
                 runCatching { controller.removeListener(playerListener) }
                 _controllerFlow.value = null
             }
-            controllerFuture = null
-            isConnectingController = false
+            val currentFuture = controllerFuture
+            val isSameFuture = currentFuture == null || (currentFuture.isDone && runCatching { currentFuture.get() }.getOrNull() === controller)
+            if (isSameFuture) {
+                controllerFuture = null
+                isConnectingController = false
+            }
             progressTickerJob?.cancel()
             stallWatchdogJob?.cancel()
             _uiState.update { it.copy(isPlaying = false, isBuffering = false) }
@@ -550,7 +584,7 @@ class PlayerManager(
             runCatching { current.removeListener(playerListener) }
             _controllerFlow.value = null
         }
-        if (isConnectingController) return
+        if (isConnectingController && controllerFuture?.isDone == false) return
         connectController()
     }
 
@@ -560,7 +594,8 @@ class PlayerManager(
             isConnectingController = true
             return
         }
-        if (oldFuture != null && oldFuture.isDone) {
+        if (oldFuture != null) {
+            runCatching { MediaController.releaseFuture(oldFuture) }
             controllerFuture = null
         }
         isConnectingController = true
@@ -571,10 +606,25 @@ class PlayerManager(
                 .buildAsync()
             controllerFuture = future
             future.addListener({
+                if (controllerFuture !== future) {
+                    runCatching { MediaController.releaseFuture(future) }
+                    return@addListener
+                }
                 isConnectingController = false
                 val controller = runCatching { future.get() }.getOrNull()
                 if (controller == null || !controller.isConnected) {
+                    runCatching { MediaController.releaseFuture(future) }
                     controllerFuture = null
+                    if (pendingMediaItem != null) {
+                        pendingMediaItem = null
+                        _uiState.update {
+                            it.copy(
+                                isBuffering = false,
+                                isLoadingStream = false,
+                                errorMessage = "Unable to connect to media player"
+                            )
+                        }
+                    }
                     return@addListener
                 }
                 _controllerFlow.value?.takeIf { it !== controller }?.let { prev ->
@@ -591,6 +641,16 @@ class PlayerManager(
         if (!started) {
             isConnectingController = false
             controllerFuture = null
+            if (pendingMediaItem != null) {
+                pendingMediaItem = null
+                _uiState.update {
+                    it.copy(
+                        isBuffering = false,
+                        isLoadingStream = false,
+                        errorMessage = "Unable to start playback service"
+                    )
+                }
+            }
         }
     }
 
@@ -632,8 +692,9 @@ class PlayerManager(
         }
 
         streamLoadJob = scope.launch {
-            runCatching {
+            try {
                 val rawDetails = repository.fetchVideoDetails(videoUrl)
+                ensureActive()
                 activeExtractorClient = rawDetails.extractedClient
                 triedClients.add(activeExtractorClient)
                 val details = rawDetails.copy(
@@ -642,9 +703,14 @@ class PlayerManager(
                     }.getOrDefault(rawDetails.relatedVideos)
                 )
                 val history = runCatching { watchHistoryDao.getByUrl(details.url) }.getOrNull()
-                val resumeMs = history?.positionMs?.takeIf {
-                    it > 3_000L && (details.durationSeconds <= 0L || it < details.durationSeconds * 1000L - 8_000L)
-                } ?: 0L
+                ensureActive()
+                val resumeMs = if (details.isLive) {
+                    C.TIME_UNSET
+                } else {
+                    history?.positionMs?.takeIf {
+                        it > 3_000L && (details.durationSeconds <= 0L || it < details.durationSeconds * 1000L - 8_000L)
+                    } ?: 0L
+                }
 
                 val defaultQuality = pickDefaultQuality(details.videoStreams, preferredQualityLabel, activeExtractorClient)
                 val defaultAudio = AudioTrackPreferences.pickPreferredTrack(
@@ -662,7 +728,7 @@ class PlayerManager(
                             channelAvatarUrl = details.channelAvatarUrl,
                             thumbnailUrl = details.thumbnailUrl,
                             durationSeconds = details.durationSeconds,
-                            positionMs = resumeMs,
+                            positionMs = if (resumeMs == C.TIME_UNSET) 0L else resumeMs,
                             watchedAt = System.currentTimeMillis()
                         )
                     )
@@ -674,6 +740,7 @@ class PlayerManager(
                     audio = defaultAudio,
                     audioOnly = audioOnly
                 )
+                ensureActive()
 
                 _uiState.update {
                     it.copy(
@@ -685,7 +752,7 @@ class PlayerManager(
                         isOffline = false,
                         isLoadingStream = false,
                         durationMs = details.durationSeconds * 1000L,
-                        positionMs = resumeMs,
+                        positionMs = if (resumeMs == C.TIME_UNSET) 0L else resumeMs,
                         errorMessage = null
                     )
                 }
@@ -732,10 +799,13 @@ class PlayerManager(
                         }
                     }
                 }
-            }.onFailure { throwable ->
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (throwable: Exception) {
                 _uiState.update {
                     it.copy(
                         isLoadingStream = false,
+                        isBuffering = false,
                         errorMessage = throwable.localizedMessage ?: "Unable to extract YouTube stream"
                     )
                 }
@@ -745,6 +815,19 @@ class PlayerManager(
 
     fun playOffline(download: DownloadEntity) {
         streamLoadJob?.cancel()
+        heatmapLoadJob?.cancel()
+        hdrLoadJob?.cancel()
+        stallWatchdogJob?.cancel()
+        guardianClearJob?.cancel()
+        progressTickerJob?.cancel()
+        wasInterruptedByNetwork = false
+        liveBackupStage = 0
+        recoveryAttempts = 0
+        justRecoveredMessage = null
+        triedClients.clear()
+        lastRecordedSignalKey = null
+        bufferStallTimestamps.clear()
+        startFailureCount = 0
         val videoUri = download.localVideoPath?.takeIf { File(it).exists() }?.let { Uri.fromFile(File(it)).toString() }
         val audioUri = download.localAudioPath?.takeIf { File(it).exists() }?.let { Uri.fromFile(File(it)).toString() }
 
@@ -872,7 +955,9 @@ class PlayerManager(
 
     fun setPlaybackSpeed(speed: Float) {
         val clamped = (kotlin.math.round(speed * 10f) / 10f).coerceIn(0.1f, 10.0f)
-        _controllerFlow.value?.setPlaybackSpeed(clamped)
+        _controllerFlow.value?.takeIf { it.isConnected }?.let { controller ->
+            runCatching { controller.setPlaybackSpeed(clamped) }
+        }
         _uiState.update { it.copy(playbackSpeed = clamped) }
     }
 
@@ -907,8 +992,11 @@ class PlayerManager(
     }
 
     fun togglePlayPause() {
-        val controller = _controllerFlow.value ?: return
-        if (!controller.isConnected) return
+        val controller = _controllerFlow.value
+        if (controller == null || !controller.isConnected) {
+            ensureConnected()
+            return
+        }
         runCatching {
             when {
                 controller.playbackState == Player.STATE_ENDED || _uiState.value.isEnded -> {
@@ -919,7 +1007,7 @@ class PlayerManager(
                 controller.isPlaying -> controller.pause()
                 else -> controller.play()
             }
-        }
+        }.onFailure { ensureConnected() }
     }
 
     fun pauseIfPlaying() {
@@ -930,15 +1018,22 @@ class PlayerManager(
 
     fun seekTo(positionMs: Long) {
         val clamped = positionMs.coerceAtLeast(0L)
-        _controllerFlow.value?.takeIf { it.isConnected }?.let { controller ->
-            runCatching { controller.seekTo(clamped) }
+        bufferStallTimestamps.clear()
+        val controller = _controllerFlow.value
+        if (controller != null && controller.isConnected) {
+            runCatching { controller.seekTo(clamped) }.onFailure { ensureConnected() }
+        } else {
+            ensureConnected()
         }
         _uiState.update { it.copy(positionMs = clamped, isEnded = false) }
     }
 
     fun skipBy(deltaMs: Long) {
-        val controller = _controllerFlow.value ?: return
-        if (!controller.isConnected) return
+        val controller = _controllerFlow.value
+        if (controller == null || !controller.isConnected) {
+            ensureConnected()
+            return
+        }
         val duration = runCatching { controller.duration }.getOrDefault(0L).takeIf { it > 0 } ?: Long.MAX_VALUE
         val current = runCatching { controller.currentPosition }.getOrDefault(_uiState.value.positionMs)
         val target = (current + deltaMs).coerceIn(0L, duration)
@@ -964,6 +1059,7 @@ class PlayerManager(
         progressTickerJob?.cancel()
         stallWatchdogJob?.cancel()
         guardianClearJob?.cancel()
+        pendingMediaItem = null
         wasInterruptedByNetwork = false
         persistCurrentPosition(recordSignal = true)
         lastRecordedSignalKey = null
@@ -1023,9 +1119,11 @@ class PlayerManager(
         forceHlsOverride: Boolean? = null,
         forceDashOverride: Boolean = false
     ): MediaItem {
-        val isDash = forceDashOverride && !details.dashMpdUrl.isNullOrBlank()
+        val isDash = (forceDashOverride && !details.dashMpdUrl.isNullOrBlank()) ||
+            (forceHlsOverride != true && !audioOnly && quality == null && details.hlsUrl.isNullOrBlank() && !details.dashMpdUrl.isNullOrBlank())
         val isHls = !isDash && !details.hlsUrl.isNullOrBlank() && (
-            forceHlsOverride == true || (forceHlsOverride == null && (details.isLive || quality == null))
+            forceHlsOverride == true ||
+                (forceHlsOverride == null && !audioOnly && ((details.isLive && quality == null) || (details.isLive && details.videoStreams.isEmpty()) || quality == null))
             )
         activeIsHls = isHls
         val videoUrl = when {
@@ -1033,7 +1131,7 @@ class PlayerManager(
             isHls -> details.hlsUrl
             else -> quality?.url
         }
-        val audioUrl = if (!isDash && !isHls && (audioOnly || quality?.isVideoOnly == true)) audio?.url else null
+        val audioUrl = if (!isDash && !isHls && (audioOnly || quality?.isVideoOnly == true || quality == null)) audio?.url else null
         val primaryUrl = when {
             audioOnly && !audioUrl.isNullOrBlank() -> audioUrl
             !videoUrl.isNullOrBlank() -> videoUrl
@@ -1141,7 +1239,11 @@ class PlayerManager(
 
     private fun startMediaItem(controller: MediaController, item: MediaItem, startPositionMs: Long) {
         runCatching {
-            controller.setMediaItem(item, startPositionMs)
+            if (startPositionMs == C.TIME_UNSET) {
+                controller.setMediaItem(item)
+            } else {
+                controller.setMediaItem(item, startPositionMs)
+            }
             controller.setPlaybackSpeed(_uiState.value.playbackSpeed)
             controller.prepare()
             controller.play()

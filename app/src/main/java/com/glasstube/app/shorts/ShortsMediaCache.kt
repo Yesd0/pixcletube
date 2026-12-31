@@ -17,8 +17,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
+import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 /**
  * Dedicated 120 MB LRU disk cache + cancellable opening-chunk prefetcher for Shorts.
@@ -48,7 +50,17 @@ object ShortsMediaCache {
 
     fun clearCache(context: Context) {
         prefetchedKeys.clear()
-        val active = cache ?: return
+        val active = cache
+        if (active == null) {
+            synchronized(this) {
+                if (cache == null) {
+                    runCatching {
+                        File(context.applicationContext.cacheDir, "shorts_stream_cache").deleteRecursively()
+                    }
+                }
+            }
+            return
+        }
         runCatching {
             active.keys.toList().forEach { key ->
                 active.removeResource(key)
@@ -56,11 +68,39 @@ object ShortsMediaCache {
         }
     }
 
+    private fun buildHeaderClient(defaultUserAgent: String, isPrefetch: Boolean) =
+        HttpClientProvider.streamingClient.newBuilder()
+            .apply {
+                if (isPrefetch) {
+                    connectTimeout(6, TimeUnit.SECONDS)
+                    readTimeout(6, TimeUnit.SECONDS)
+                    callTimeout(8, TimeUnit.SECONDS)
+                }
+            }
+            .addInterceptor { chain ->
+                val orig = chain.request()
+                val urlStr = orig.url.toString()
+                val builder = orig.newBuilder()
+                if (YoutubeParsingHelper.isVisionOsStreamingUrl(urlStr)) {
+                    builder.header("User-Agent", YoutubeParsingHelper.getVisionOsUserAgent(null))
+                } else if (orig.header("User-Agent").isNullOrBlank()) {
+                    builder.header("User-Agent", defaultUserAgent)
+                }
+                if (YoutubeParsingHelper.isWebStreamingUrl(urlStr)) {
+                    builder
+                        .header("Origin", "https://www.youtube.com")
+                        .header("Referer", "https://www.youtube.com")
+                }
+                chain.proceed(builder.build())
+            }
+            .build()
+
     fun createCacheDataSourceFactory(
         context: Context,
-        userAgent: String
+        userAgent: String,
+        isPrefetch: Boolean = false
     ): CacheDataSource.Factory {
-        val upstreamFactory = OkHttpDataSource.Factory(HttpClientProvider.sharedClient)
+        val upstreamFactory = OkHttpDataSource.Factory(buildHeaderClient(userAgent, isPrefetch))
             .setUserAgent(userAgent)
         return CacheDataSource.Factory()
             .setCache(getCache(context))
@@ -83,7 +123,7 @@ object ShortsMediaCache {
             source.audioUrl
         }
 
-        val factory = createCacheDataSourceFactory(context.applicationContext, source.userAgent)
+        val factory = createCacheDataSourceFactory(context.applicationContext, source.userAgent, isPrefetch = true)
         if (!audioUrl.isNullOrBlank()) {
             prefetchUrl(factory, audioUrl, audioMaxBytes)
         }

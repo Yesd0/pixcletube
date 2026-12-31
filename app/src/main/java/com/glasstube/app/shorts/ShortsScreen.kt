@@ -174,8 +174,23 @@ fun ShortsScreen(
     val latestActiveId by rememberUpdatedState(activePlayableVideoId)
     val latestPreparedId by rememberUpdatedState(preparedVideoId)
     val latestSpeed by rememberUpdatedState(playbackSpeed)
+    val latestItems by rememberUpdatedState(items)
+    var hasRenderedCurrentSource by remember { mutableStateOf(false) }
+    val retriedVideoIds = remember { mutableSetOf<String>() }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val resolvedCacheOrder = remember { ArrayDeque<String>() }
+    val putResolvedCache: (String, ShortStreamSource, String?) -> Unit = { id, src, keepId ->
+        resolvedCache[id] = src
+        resolvedCacheOrder.remove(id)
+        resolvedCacheOrder.addLast(id)
+        while (resolvedCacheOrder.size > 20) {
+            val oldest = resolvedCacheOrder.firstOrNull { it != keepId } ?: break
+            resolvedCacheOrder.remove(oldest)
+            resolvedCache.remove(oldest)
+        }
+    }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(shortsPlayer) {
         onDispose {
             playJob?.cancel()
             prefetchJob?.cancel()
@@ -184,18 +199,23 @@ fun ShortsScreen(
         }
     }
 
-    val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, shortsPlayer) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_PAUSE,
                 Lifecycle.Event.ON_STOP -> {
-                    if (shortsPlayer.isPlaying) {
-                        shortsPlayer.pause()
-                    }
+                    playJob?.cancel()
+                    prefetchJob?.cancel()
+                    shortsPlayer.pause()
                 }
                 Lifecycle.Event.ON_RESUME -> {
-                    if (latestIsTabActive && !latestIsUserPaused && latestActiveId != null) {
+                    if (latestIsTabActive &&
+                        !latestIsUserPaused &&
+                        latestActiveId != null &&
+                        latestPreparedId == latestActiveId &&
+                        shortsPlayer.playerError == null &&
+                        shortsPlayer.playbackState != Player.STATE_IDLE
+                    ) {
                         shortsPlayer.setPlaybackSpeed(latestSpeed)
                         shortsPlayer.play()
                     }
@@ -215,13 +235,30 @@ fun ShortsScreen(
         }
     }
 
+    LaunchedEffect(items.isEmpty()) {
+        if (items.isEmpty()) {
+            playJob?.cancel()
+            prefetchJob?.cancel()
+            activePlayableVideoId = null
+            preparedVideoId = null
+            renderedVideoId = null
+            hasRenderedCurrentSource = false
+            isBufferingVideo = false
+            shortsPlayer.stop()
+            shortsPlayer.clearMediaItems()
+        }
+    }
+
     LaunchedEffect(isTabActive) {
         if (!isTabActive) {
+            playJob?.cancel()
             prefetchJob?.cancel()
-            shortsPlayer.pause()
-        } else if (!isUserPaused && activePlayableVideoId != null && preparedVideoId == activePlayableVideoId) {
-            shortsPlayer.setPlaybackSpeed(playbackSpeed)
-            shortsPlayer.play()
+            // Release hardware video decoders while covered by expanded player or other overlays
+            shortsPlayer.stop()
+            shortsPlayer.clearMediaItems()
+            preparedVideoId = null
+            renderedVideoId = null
+            hasRenderedCurrentSource = false
         }
     }
 
@@ -265,12 +302,14 @@ fun ShortsScreen(
 
         if (activePlayableVideoId != videoId) return
         renderedVideoId = null
+        hasRenderedCurrentSource = false
         preparedVideoId = videoId
         isBufferingVideo = true
         shortsPlayer.setMediaSource(mediaSource, resumeMs)
         shortsPlayer.setPlaybackSpeed(playbackSpeed)
         shortsPlayer.prepare()
-        if (latestIsTabActive && !isUserPaused) {
+        val isResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        if (latestIsTabActive && isResumed && !isUserPaused) {
             shortsPlayer.playWhenReady = true
             shortsPlayer.play()
         } else {
@@ -281,6 +320,9 @@ fun ShortsScreen(
     fun prepareAndPlay(item: ShortItem, allowStartPlayback: Boolean) {
         playJob?.cancel()
         prefetchJob?.cancel()
+        if (allowStartPlayback && preparedVideoId != item.videoId) {
+            shortsPlayer.pause()
+        }
         activePlayableVideoId = item.videoId
         playJob = scope.launch {
             if (allowStartPlayback) {
@@ -291,22 +333,23 @@ fun ShortsScreen(
             val source = if (cached != null) {
                 isResolvingCurrent = false
                 shortsRepository.applyPreferredAudio(cached, preferredAudioCode)
-                    .also { resolvedCache[item.videoId] = it }
+                    .also { putResolvedCache(item.videoId, it, item.videoId) }
             } else {
                 isResolvingCurrent = true
                 val res = shortsRepository.resolveShortStream(item.videoId, preferredAudioCode)
                 if (activePlayableVideoId == item.videoId) {
                     isResolvingCurrent = false
                 }
-                res.getOrNull() ?: run {
-                    if (activePlayableVideoId == item.videoId) {
+                val resolved = res.getOrNull()
+                if (resolved == null) {
+                    if (allowStartPlayback && activePlayableVideoId == item.videoId) {
                         isBufferingVideo = false
                         pendingSkipVideoId = item.videoId
                     }
                     return@launch
-                }.also {
-                    resolvedCache[item.videoId] = it
                 }
+                putResolvedCache(item.videoId, resolved, item.videoId)
+                resolved
             }
 
             if (activePlayableVideoId != item.videoId || !allowStartPlayback) return@launch
@@ -322,13 +365,13 @@ fun ShortsScreen(
             val old = resolvedCache[vid] ?: return@forEach
             val updated = shortsRepository.applyPreferredAudio(old, preferredAudioCode)
             if (updated != old) {
-                resolvedCache[vid] = updated
+                putResolvedCache(vid, updated, curVid)
                 if (vid == curVid) currentUpdated = updated
             }
         }
         val updatedSource = currentUpdated
         if (curVid != null && updatedSource != null && isTabActive) {
-            val pos = shortsPlayer.currentPosition.coerceAtLeast(0L)
+            val pos = if (preparedVideoId == curVid) shortsPlayer.currentPosition.coerceAtLeast(0L) else 0L
             buildAndStartSource(curVid, updatedSource, pos)
         }
     }
@@ -338,6 +381,7 @@ fun ShortsScreen(
             override fun onRenderedFirstFrame() {
                 val pId = latestPreparedId
                 if (pId != null && pId == latestActiveId) {
+                    hasRenderedCurrentSource = true
                     renderedVideoId = pId
                     isBufferingVideo = false
                 }
@@ -345,24 +389,23 @@ fun ShortsScreen(
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 isBufferingVideo = playbackState == Player.STATE_BUFFERING
-                val pId = latestPreparedId
-                if (playbackState == Player.STATE_READY &&
-                    shortsPlayer.videoSize.width > 0 &&
-                    pId != null &&
-                    pId == latestActiveId
-                ) {
-                    renderedVideoId = pId
-                }
             }
 
             override fun onPlayerError(error: PlaybackException) {
                 val vid = latestPreparedId ?: latestActiveId ?: return
                 resolvedCache.remove(vid)
+                resolvedCacheOrder.remove(vid)
                 shortsRepository.invalidateCachedStream(vid)
                 preparedVideoId = null
+                hasRenderedCurrentSource = false
                 isBufferingVideo = false
                 renderedVideoId = null
-                pendingSkipVideoId = vid
+                val itemToRetry = latestItems.firstOrNull { it.videoId == vid }
+                if (itemToRetry != null && retriedVideoIds.add(vid) && latestIsTabActive) {
+                    prepareAndPlay(itemToRetry, allowStartPlayback = true)
+                } else {
+                    pendingSkipVideoId = vid
+                }
             }
         }
         shortsPlayer.addListener(listener)
@@ -418,17 +461,25 @@ fun ShortsScreen(
 
             else -> {
                 val pagerState = rememberPagerState(pageCount = { items.size })
+                val firstItemId = items.firstOrNull()?.videoId
+                LaunchedEffect(firstItemId) {
+                    if (firstItemId != null && pagerState.currentPage != 0 && activePlayableVideoId != firstItemId) {
+                        runCatching { pagerState.scrollToPage(0) }
+                    }
+                }
                 val currentIdx by remember { derivedStateOf { pagerState.currentPage } }
                 val currentItem = items.getOrNull(currentIdx)
                 val currentId = currentItem?.videoId
                 val isScrolling = pagerState.isScrollInProgress
 
-                // Start resolving URLs + prefetching thumbnails on currentPage (250-400ms sooner than waiting for settledPage!)
+                // Start resolving URLs + prefetching thumbnails on currentPage only while tab is active
                 LaunchedEffect(currentIdx, currentId, isTabActive) {
+                    if (!isTabActive) return@LaunchedEffect
                     val current = items.getOrNull(currentIdx) ?: return@LaunchedEffect
                     activePlayableVideoId = current.videoId
                     if (preparedVideoId != current.videoId) {
                         renderedVideoId = null
+                        hasRenderedCurrentSource = false
                     }
                     shortsRepository.markShortSeen(current.videoId)
 
@@ -447,7 +498,7 @@ fun ShortsScreen(
                     }
 
                     // If finger is still dragging across 50%, only pre-resolve stream metadata without churning MediaCodec
-                    if (isTabActive && isScrolling) {
+                    if (isScrolling) {
                         prepareAndPlay(current, allowStartPlayback = false)
                     }
 
@@ -458,10 +509,7 @@ fun ShortsScreen(
                                 shortsRepository.resolveShortStream(upcoming.videoId, preferredAudioCode)
                                     .getOrNull()
                                     ?.let {
-                                        if (resolvedCache.size >= 20) {
-                                            resolvedCache.keys.firstOrNull { k -> k != current.videoId }?.let(resolvedCache::remove)
-                                        }
-                                        resolvedCache[upcoming.videoId] = it
+                                        putResolvedCache(upcoming.videoId, it, current.videoId)
                                     }
                             }
                         }
@@ -478,9 +526,7 @@ fun ShortsScreen(
                     if (isScrolling) {
                         renderedVideoId = null
                         prefetchJob?.cancel()
-                        if (shortsPlayer.isPlaying) {
-                            shortsPlayer.pause()
-                        }
+                        shortsPlayer.pause()
                         return@LaunchedEffect
                     }
 
@@ -488,10 +534,10 @@ fun ShortsScreen(
 
                     if (preparedVideoId == current.videoId && shortsPlayer.playerError == null && shortsPlayer.playbackState != Player.STATE_IDLE) {
                         activePlayableVideoId = current.videoId
-                        if (!isUserPaused) {
+                        if (!isUserPaused && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
                             shortsPlayer.setPlaybackSpeed(playbackSpeed)
                             shortsPlayer.play()
-                            if (shortsPlayer.playbackState == Player.STATE_READY && shortsPlayer.videoSize.width > 0) {
+                            if (hasRenderedCurrentSource) {
                                 renderedVideoId = current.videoId
                                 isBufferingVideo = false
                             }
@@ -517,7 +563,7 @@ fun ShortsScreen(
                             val src = resolvedCache[upcoming.videoId]
                                 ?: shortsRepository.resolveShortStream(upcoming.videoId, preferredAudioCode)
                                     .getOrNull()
-                                    ?.also { resolvedCache[upcoming.videoId] = it }
+                                    ?.also { putResolvedCache(upcoming.videoId, it, currentId) }
                             if (src != null) {
                                 ShortsMediaCache.prefetchStream(context, src)
                             }
@@ -525,8 +571,9 @@ fun ShortsScreen(
                     }
                 }
 
-                // Smoothly skip past an unplayable Short without jarring mid-scroll index deletions
-                LaunchedEffect(pendingSkipVideoId) {
+                // Smoothly skip past an unplayable Short only when visible and not dragging
+                LaunchedEffect(pendingSkipVideoId, isTabActive, isScrolling) {
+                    if (!isTabActive || isScrolling) return@LaunchedEffect
                     val failVid = pendingSkipVideoId ?: return@LaunchedEffect
                     pendingSkipVideoId = null
                     shortsRepository.markShortSeen(failVid)
@@ -625,10 +672,11 @@ fun ShortsScreen(
                                 .pointerInput(shortItem.videoId) {
                                     detectTapGestures(
                                         onTap = {
-                                            if (shortsPlayer.isPlaying) {
+                                            if (!latestIsTabActive || latestPreparedId != shortItem.videoId) return@detectTapGestures
+                                            if (!isUserPaused || shortsPlayer.playWhenReady) {
                                                 shortsPlayer.pause()
                                                 isUserPaused = true
-                                            } else {
+                                            } else if (shortsPlayer.playerError == null && shortsPlayer.playbackState != Player.STATE_IDLE) {
                                                 shortsPlayer.play()
                                                 isUserPaused = false
                                             }
@@ -859,7 +907,7 @@ fun ShortsScreen(
                                 isAutoQuality = true
                             )
                             resolvedCache[currentVid] = updated
-                            val pos = shortsPlayer.currentPosition.coerceAtLeast(0L)
+                            val pos = if (preparedVideoId == currentVid) shortsPlayer.currentPosition.coerceAtLeast(0L) else 0L
                             buildAndStartSource(currentVid, updated, pos)
                         },
                         onSelectQuality = { quality ->
@@ -869,7 +917,7 @@ fun ShortsScreen(
                                 isAutoQuality = false
                             )
                             resolvedCache[currentVid] = updated
-                            val pos = shortsPlayer.currentPosition.coerceAtLeast(0L)
+                            val pos = if (preparedVideoId == currentVid) shortsPlayer.currentPosition.coerceAtLeast(0L) else 0L
                             buildAndStartSource(currentVid, updated, pos)
                         },
                         onSelectAudio = { audio ->
@@ -888,7 +936,7 @@ fun ShortsScreen(
                                 selectedAudio = audio
                             )
                             resolvedCache[currentVid] = updated
-                            val pos = shortsPlayer.currentPosition.coerceAtLeast(0L)
+                            val pos = if (preparedVideoId == currentVid) shortsPlayer.currentPosition.coerceAtLeast(0L) else 0L
                             buildAndStartSource(currentVid, updated, pos)
                         },
                         onSelectSpeed = { speed ->

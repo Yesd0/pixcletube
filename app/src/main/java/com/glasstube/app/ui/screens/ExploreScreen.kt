@@ -64,6 +64,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -194,6 +195,7 @@ fun HomeScreen(
     val maxPullPx = with(density) { 148.dp.toPx() }
     val pullOffset = remember { Animatable(0f) }
     var armedHapticFired by remember { mutableStateOf(false) }
+    val latestIsRefreshing by rememberUpdatedState(state.isRefreshing)
 
     LaunchedEffect(state.isRefreshing) {
         if (!state.isRefreshing && pullOffset.value > 0f) {
@@ -238,6 +240,12 @@ fun HomeScreen(
                     armedHapticFired = false
                     pullOffset.animateTo(pullThresholdPx * 0.78f, spring(stiffness = 420f, dampingRatio = 0.82f))
                     onRefresh()
+                    scope.launch {
+                        kotlinx.coroutines.delay(250L)
+                        if (!latestIsRefreshing && pullOffset.value > 0f) {
+                            pullOffset.animateTo(0f, spring(stiffness = 420f, dampingRatio = 0.85f))
+                        }
+                    }
                 } else if (pullOffset.value > 0f) {
                     armedHapticFired = false
                     pullOffset.animateTo(0f, spring(stiffness = 420f, dampingRatio = 0.85f))
@@ -255,8 +263,8 @@ fun HomeScreen(
         }
     }
 
-    // Infinite Home scrolling: never stop on nextPage == null
-    LaunchedEffect(shouldLoadMore, state.videos.size, state.isLoading, state.isLoadingMore) {
+    // Infinite Home scrolling: trigger on scroll/size advance (not isLoadingMore toggle) to avoid tight retry loops
+    LaunchedEffect(shouldLoadMore, state.videos.size, state.isLoading) {
         if (shouldLoadMore && state.videos.isNotEmpty() && !state.isLoading && !state.isLoadingMore) {
             onLoadMore()
         }
@@ -400,6 +408,63 @@ fun HomeScreen(
                                             )
                                             Text(
                                                 text = "Retry",
+                                                style = MaterialTheme.typography.labelLarge.copy(
+                                                    color = MonochromeColors.Obsidian
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                state.videos.isEmpty() && state.channels.isEmpty() && !state.isLoading && !state.isColdStart -> {
+                    item(key = "home_empty_refresh") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 28.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            FrostedGlassCard(modifier = Modifier.fillMaxWidth()) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(24.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Text(
+                                        text = "No fresh videos right now",
+                                        style = MaterialTheme.typography.titleMedium
+                                    )
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Text(
+                                        text = "Tap refresh to fetch a new batch of recommendations.",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        textAlign = TextAlign.Center
+                                    )
+                                    Spacer(modifier = Modifier.height(16.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(50))
+                                            .background(MonochromeColors.SoftIcePill)
+                                            .clickable(onClick = onRefresh)
+                                            .padding(horizontal = 20.dp, vertical = 10.dp)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Refresh,
+                                                contentDescription = null,
+                                                tint = MonochromeColors.Obsidian,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Text(
+                                                text = "Refresh",
                                                 style = MaterialTheme.typography.labelLarge.copy(
                                                     color = MonochromeColors.Obsidian
                                                 )

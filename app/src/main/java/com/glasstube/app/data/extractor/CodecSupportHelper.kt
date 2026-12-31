@@ -1,10 +1,11 @@
 package com.glasstube.app.data.extractor
 
 import android.content.Context
+import android.hardware.display.DisplayManager
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.os.Build
-import android.view.WindowManager
+import android.view.Display
 
 /**
  * Inspects device MediaCodec hardware decoders and HDR display capabilities once
@@ -65,7 +66,7 @@ object CodecSupportHelper {
         }
         val lower = codecString.lowercase()
         if (lower.startsWith("vp09.02") || lower.startsWith("vp09.03")) return true
-        if (lower.startsWith("av01.") && lower.contains(".10.")) return true
+        // Only treat AV1 10-bit as HDR when paired with known HDR transfer metadata / HDR label / HDR itag above.
         return false
     }
 
@@ -137,9 +138,8 @@ object CodecSupportHelper {
     private fun detectHdrDisplay(context: Context): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
         return runCatching {
-            val wm = context.getSystemService(WindowManager::class.java) ?: return@runCatching false
-            @Suppress("DEPRECATION")
-            val display = wm.defaultDisplay ?: return@runCatching false
+            val dm = context.getSystemService(DisplayManager::class.java) ?: return@runCatching false
+            val display = dm.getDisplay(Display.DEFAULT_DISPLAY) ?: return@runCatching false
             val types = display.hdrCapabilities?.supportedHdrTypes ?: return@runCatching false
             types.isNotEmpty()
         }.getOrDefault(false)

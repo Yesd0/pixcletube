@@ -337,19 +337,24 @@ class YoutubeRepository(
         val videoId = VideoCode.extractAnyVideoId(normalizedUrl)
             ?: VideoCode.extractAnyVideoId(videoUrl)
 
-        if (forceBackupClient != null && !videoId.isNullOrBlank()) {
+        if (forceBackupClient != null) {
+            if (videoId.isNullOrBlank()) error("Invalid YouTube video ID for backup client")
             val backup = runCatching {
                 fetchVideoDetailsViaInnertube(videoId, normalizedUrl, forceBackupClient)
             }.getOrNull()
-            if (backup != null) return@withContext backup
+            return@withContext backup ?: error("Backup client $forceBackupClient returned no playable streams")
         }
 
         val newPipeDetails = runCatching {
-            val info = runCatching {
+            val info = if (normalizedUrl != videoUrl) {
+                runCatching {
+                    StreamInfo.getInfo(ServiceList.YouTube, videoUrl)
+                }.recoverCatching {
+                    StreamInfo.getInfo(ServiceList.YouTube, normalizedUrl)
+                }.getOrThrow()
+            } else {
                 StreamInfo.getInfo(ServiceList.YouTube, videoUrl)
-            }.recoverCatching {
-                StreamInfo.getInfo(ServiceList.YouTube, normalizedUrl)
-            }.getOrThrow()
+            }
 
             val isLive = info.streamType == StreamType.LIVE_STREAM ||
                 info.streamType == StreamType.AUDIO_LIVE_STREAM
@@ -358,7 +363,8 @@ class YoutubeRepository(
             val combinedVideoOptions = buildVideoOptions(
                 progressive = info.videoStreams.orEmpty(),
                 adaptive = info.videoOnlyStreams.orEmpty(),
-                preferVideoOnly = audioOptions.size > 1
+                preferVideoOnly = audioOptions.size > 1,
+                hasAudio = audioOptions.isNotEmpty()
             )
             val related = mapInfoItems(info.relatedItems.orEmpty()).videos
 
@@ -445,7 +451,7 @@ class YoutubeRepository(
             }
         }
 
-        newPipeDetails ?: error("Unable to extract playable YouTube stream from all clients")
+        error("Unable to extract playable YouTube stream from all clients")
     }
 
     private fun fetchVideoDetailsViaInnertube(
@@ -492,6 +498,11 @@ class YoutubeRepository(
             val text = resp.body?.string().orEmpty()
             if (text.isBlank()) null else JSONObject(text)
         } ?: return null
+
+        val playabilityStatus = json.optJSONObject("playabilityStatus")?.optString("status").orEmpty()
+        if (playabilityStatus.isNotBlank() && !playabilityStatus.equals("OK", ignoreCase = true)) {
+            return null
+        }
 
         val streamingData = json.optJSONObject("streamingData") ?: return null
         val videoRaw = mutableListOf<VideoStreamOption>()
@@ -594,7 +605,12 @@ class YoutubeRepository(
             .distinctBy { it.trackKey }
 
         val preferVideoOnly = sortedAudio.size > 1
-        val sortedVideo = videoRaw
+        val playableVideoPool = if (sortedAudio.isEmpty() && videoRaw.any { !it.isVideoOnly }) {
+            videoRaw.filter { !it.isVideoOnly }
+        } else {
+            videoRaw
+        }
+        val sortedVideo = playableVideoPool
             .sortedWith(
                 compareByDescending<VideoStreamOption> { it.height }
                     .thenByDescending { it.fps }
@@ -945,7 +961,8 @@ class YoutubeRepository(
     private fun buildVideoOptions(
         progressive: List<VideoStream>,
         adaptive: List<VideoStream>,
-        preferVideoOnly: Boolean
+        preferVideoOnly: Boolean,
+        hasAudio: Boolean = true
     ): List<VideoStreamOption> {
         val allowHdr = CodecSupportHelper.canPlayHdr()
         val all = (adaptive + progressive)
@@ -962,6 +979,9 @@ class YoutubeRepository(
                     qualityLabel = stream.resolution.orEmpty()
                 )
                 if (isHdr && (!allowHdr || !CodecSupportHelper.hdrCodecSupported(codec))) {
+                    return@mapNotNull null
+                }
+                if (!isHdr && codec.contains("av01", ignoreCase = true) && !CodecSupportHelper.hasHardwareAv1) {
                     return@mapNotNull null
                 }
                 val label = if (isHdr && !rawLabel.contains("HDR", ignoreCase = true)) {
@@ -987,7 +1007,12 @@ class YoutubeRepository(
             }
 
         // Prioritize hardware-accelerated codecs (H.264/VP9 over software AV1) so 4K plays smoothly.
-        return all
+        val playablePool = if (!hasAudio && all.any { !it.isVideoOnly }) {
+            all.filter { !it.isVideoOnly }
+        } else {
+            all
+        }
+        return playablePool
             .sortedWith(
                 compareByDescending<VideoStreamOption> { it.height }
                     .thenByDescending { it.fps }
@@ -1131,8 +1156,7 @@ class YoutubeRepository(
 
     private fun normalizePlayableVideoUrl(rawUrl: String): String {
         val trimmed = rawUrl.trim()
-        if ("/shorts/" !in trimmed) return trimmed
-        val id = trimmed.substringAfter("/shorts/").substringBefore("?").substringBefore("/")
-        return if (id.isNotBlank()) "https://www.youtube.com/watch?v=$id" else trimmed
+        val id = VideoCode.extractAnyVideoId(trimmed)
+        return if (!id.isNullOrBlank()) "https://www.youtube.com/watch?v=$id" else trimmed
     }
 }

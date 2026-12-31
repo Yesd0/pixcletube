@@ -115,6 +115,9 @@ class YouTubeWebRepository(context: Context) {
     @Volatile
     private var regionCode: String = "US"
 
+    @Volatile
+    private var isDisconnecting: Boolean = false
+
     fun setContentRegion(code: String) {
         regionCode = code.trim().uppercase().ifBlank { "US" }
     }
@@ -123,20 +126,23 @@ class YouTubeWebRepository(context: Context) {
 
     fun getStoredCookies(): String = prefs.getString(KEY_COOKIES, "").orEmpty()
 
+    /** Fast prefs-only auth check safe to call on the main thread without initializing WebView/CookieManager. */
     fun hasValidAuthCookies(): Boolean {
-        val raw = getEffectiveCookies()
+        if (isDisconnecting) return false
+        val raw = getStoredCookies()
         return extractCookieValue(raw, "SAPISID") != null ||
             extractCookieValue(raw, "__Secure-3PAPISID") != null
     }
 
     private fun getEffectiveCookies(): String {
+        if (isDisconnecting) return ""
+        val saved = getStoredCookies()
         val live = runCatching {
             CookieManager.getInstance().getCookie(YOUTUBE_ORIGIN).orEmpty()
         }.getOrDefault("")
-        val saved = getStoredCookies()
         return when {
             live.contains("SAPISID=") || live.contains("__Secure-3PAPISID=") -> {
-                if (live != saved && live.isNotBlank()) {
+                if (!isDisconnecting && live != saved && live.isNotBlank()) {
                     prefs.edit().putString(KEY_COOKIES, live).apply()
                 }
                 live
@@ -151,7 +157,10 @@ class YouTubeWebRepository(context: Context) {
     private fun getActiveAuthUser(): String = prefs.getString(KEY_SELECTED_AUTH_USER, "0").orEmpty().ifBlank { "0" }
 
     private fun loadAccountInfo(): YouTubeAccountInfo {
-        val connected = prefs.getBoolean(KEY_CONNECTED, false) && hasValidAuthCookies()
+        val raw = getStoredCookies()
+        val hasCookies = extractCookieValue(raw, "SAPISID") != null ||
+            extractCookieValue(raw, "__Secure-3PAPISID") != null
+        val connected = prefs.getBoolean(KEY_CONNECTED, false) && hasCookies
         if (!connected) return YouTubeAccountInfo()
         val channels = decodeChannelsJson(prefs.getString(KEY_CHANNELS_JSON, "").orEmpty())
         val pageId = getActivePageId()
@@ -189,10 +198,30 @@ class YouTubeWebRepository(context: Context) {
             runCatching {
                 val cleaned = cookieHeader.trim()
                 require(cleaned.isNotBlank()) { "No YouTube session cookies captured." }
-                prefs.edit().putString(KEY_COOKIES, cleaned).apply()
+                val prevCookies = getStoredCookies()
+                val prevPageId = getActivePageId()
+                val prevAuthUser = getActiveAuthUser()
+                val isFreshLogin = prevCookies != cleaned
+                isDisconnecting = false
+                prefs.edit()
+                    .putString(KEY_COOKIES, cleaned)
+                    .apply {
+                        if (isFreshLogin) {
+                            remove(KEY_SELECTED_PAGE_ID)
+                            putString(KEY_SELECTED_AUTH_USER, "0")
+                        }
+                    }
+                    .apply()
                 ensureWebClientConfig(cleaned)
                 val menuJson = postInnertube("account/account_menu", JSONObject(), requireAuth = true)
-                    ?: error("Could not reach your YouTube account menu.")
+                if (menuJson == null) {
+                    prefs.edit()
+                        .putString(KEY_COOKIES, prevCookies)
+                        .putString(KEY_SELECTED_PAGE_ID, prevPageId)
+                        .putString(KEY_SELECTED_AUTH_USER, prevAuthUser)
+                        .apply()
+                    error("Could not reach your YouTube account menu.")
+                }
 
                 val parsed = parseAccountMenu(menuJson)
                 var resolvedChannelUrl = parsed.channelUrl
@@ -221,15 +250,27 @@ class YouTubeWebRepository(context: Context) {
     suspend fun switchChannel(channel: YouTubeChannelOption): Result<YouTubeAccountInfo> =
         withContext(Dispatchers.IO) {
             runCatching {
-                if (!hasValidAuthCookies()) error("Sign in to YouTube first")
+                val cookies = getEffectiveCookies()
+                val valid = extractCookieValue(cookies, "SAPISID") != null ||
+                    extractCookieValue(cookies, "__Secure-3PAPISID") != null
+                if (!valid) error("Sign in to YouTube first")
+                val prevPageId = getActivePageId()
+                val prevAuthUser = getActiveAuthUser()
                 prefs.edit()
                     .putString(KEY_SELECTED_PAGE_ID, channel.pageId)
                     .putString(KEY_SELECTED_AUTH_USER, channel.authUser.ifBlank { "0" })
                     .apply()
 
                 val menuJson = postInnertube("account/account_menu", JSONObject(), requireAuth = true)
-                val parsed = menuJson?.let { parseAccountMenu(it) }
-                var resolvedChannelUrl = parsed?.channelUrl.orEmpty()
+                if (menuJson == null) {
+                    prefs.edit()
+                        .putString(KEY_SELECTED_PAGE_ID, prevPageId)
+                        .putString(KEY_SELECTED_AUTH_USER, prevAuthUser)
+                        .apply()
+                    error("Failed to switch channel. Check your connection and try again.")
+                }
+                val parsed = parseAccountMenu(menuJson)
+                var resolvedChannelUrl = parsed.channelUrl
                 if (resolvedChannelUrl.isBlank()) {
                     resolvedChannelUrl = resolveOwnChannelUrlFromBrowse()
                 }
@@ -238,9 +279,9 @@ class YouTubeWebRepository(context: Context) {
                 }
                 val info = YouTubeAccountInfo(
                     isConnected = true,
-                    displayName = parsed?.displayName?.ifBlank { channel.displayName } ?: channel.displayName,
-                    handle = parsed?.handle?.ifBlank { channel.handle } ?: channel.handle,
-                    avatarUrl = parsed?.avatarUrl?.ifBlank { channel.avatarUrl } ?: channel.avatarUrl,
+                    displayName = parsed.displayName.ifBlank { channel.displayName },
+                    handle = parsed.handle.ifBlank { channel.handle },
+                    avatarUrl = parsed.avatarUrl.ifBlank { channel.avatarUrl },
                     channelUrl = resolvedChannelUrl,
                     selectedPageId = channel.pageId,
                     selectedAuthUser = channel.authUser.ifBlank { "0" },
@@ -488,12 +529,23 @@ class YouTubeWebRepository(context: Context) {
     }
 
     suspend fun disconnect() = withContext(Dispatchers.IO) {
+        isDisconnecting = true
+        cachedApiKey = null
+        cachedClientVersion = null
         prefs.edit().clear().apply()
         _accountInfo.value = YouTubeAccountInfo()
-        runCatching {
+        try {
+            val done = kotlinx.coroutines.CompletableDeferred<Unit>()
             val cm = CookieManager.getInstance()
-            cm.removeAllCookies(null)
-            cm.flush()
+            cm.removeAllCookies {
+                runCatching { cm.flush() }
+                done.complete(Unit)
+            }
+            kotlinx.coroutines.withTimeoutOrNull(3_000L) { done.await() }
+        } catch (_: Throwable) {
+            // Safe disconnect even if WebView CookieManager is unavailable
+        } finally {
+            isDisconnecting = false
         }
     }
 

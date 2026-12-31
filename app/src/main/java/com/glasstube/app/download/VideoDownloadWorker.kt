@@ -73,7 +73,7 @@ class VideoDownloadWorker(
         }
 
         val notificationId = videoUrl.hashCode() and 0x7FFFFFFF
-        setForeground(createForegroundInfo(notificationId, title, 0))
+        runCatching { setForeground(createForegroundInfo(notificationId, title, 0)) }
 
         return@withContext try {
             database.downloadDao().updateProgress(
@@ -150,6 +150,12 @@ class VideoDownloadWorker(
                 errorMessage = null
             )
             Result.success()
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                videoFile?.delete()
+                audioFile?.delete()
+            }
+            throw ce
         } catch (e: Exception) {
             videoFile?.delete()
             audioFile?.delete()
@@ -251,10 +257,15 @@ class VideoDownloadWorker(
                     .header("Range", "bytes=$start-$end")
                     .build()
                 httpClient.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful && response.code != 206) {
-                        throw IllegalStateException("HTTP ${response.code} for chunk $start-$end")
+                    if (response.code != 206) {
+                        throw IllegalStateException("Expected HTTP 206 for chunk $start-$end, got ${response.code}")
                     }
-                    return response.body.bytes()
+                    val expected = (end - start + 1L).toInt()
+                    val data = response.body.bytes()
+                    if (data.size != expected) {
+                        throw IllegalStateException("Short chunk $start-$end (${data.size}/$expected)")
+                    }
+                    return data
                 }
             } catch (e: Exception) {
                 lastError = e
@@ -309,7 +320,7 @@ class VideoDownloadWorker(
         downloadedBytes: Long,
         totalBytes: Long
     ) {
-        setForeground(createForegroundInfo(notificationId, title, progress))
+        runCatching { setForeground(createForegroundInfo(notificationId, title, progress)) }
         database.downloadDao().updateProgress(
             videoUrl = videoUrl,
             status = DownloadStatus.DOWNLOADING,

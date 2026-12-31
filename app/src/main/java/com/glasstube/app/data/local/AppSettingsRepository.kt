@@ -99,17 +99,24 @@ class AppSettingsRepository(context: Context) {
     fun selectAppIcon(option: AppIconOption) {
         if (BuildConfig.IS_TV) return
         val pm = appContext.packageManager
-        AppIconOption.entries.forEach { entry ->
-            val targetState = if (entry == option) {
-                PackageManager.COMPONENT_ENABLED_STATE_ENABLED
-            } else {
-                PackageManager.COMPONENT_ENABLED_STATE_DISABLED
-            }
+        // Enable target alias first so a mid-loop process restart never leaves the app with no launcher icon.
+        runCatching {
             pm.setComponentEnabledSetting(
-                ComponentName(appContext, entry.aliasClassName),
-                targetState,
+                ComponentName(appContext, option.aliasClassName),
+                PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
                 PackageManager.DONT_KILL_APP
             )
+        }
+        AppIconOption.entries.forEach { entry ->
+            if (entry != option) {
+                runCatching {
+                    pm.setComponentEnabledSetting(
+                        ComponentName(appContext, entry.aliasClassName),
+                        PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                        PackageManager.DONT_KILL_APP
+                    )
+                }
+            }
         }
         prefs.edit().putString(KEY_ICON, option.id).apply()
         _state.value = _state.value.copy(selectedIconId = option.id)
@@ -161,9 +168,23 @@ class AppSettingsRepository(context: Context) {
 
     suspend fun saveCustomIconFromUri(uri: Uri): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val outFile = File(appContext.filesDir, "custom_app_icon.png")
+            val previousPath = prefs.getString(KEY_CUSTOM_ICON, null)
+            val outFile = File(appContext.filesDir, "custom_app_icon_${System.currentTimeMillis()}.png")
+
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            appContext.contentResolver.openInputStream(uri)?.use { probe ->
+                BitmapFactory.decodeStream(probe, null, boundsOpts)
+            } ?: error("Unable to open image.")
+
+            val maxSourceDim = maxOf(boundsOpts.outWidth, boundsOpts.outHeight)
+            var sampleSize = 1
+            while (maxSourceDim / (sampleSize * 2) >= 512) {
+                sampleSize *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+
             appContext.contentResolver.openInputStream(uri)?.use { input ->
-                val raw = BitmapFactory.decodeStream(input)
+                val raw = BitmapFactory.decodeStream(input, null, decodeOpts)
                     ?: error("Could not read selected image.")
                 val size = 256
                 val minDim = minOf(raw.width, raw.height).coerceAtLeast(1)
@@ -192,6 +213,9 @@ class AppSettingsRepository(context: Context) {
             val savedPath = outFile.absolutePath
             prefs.edit().putString(KEY_CUSTOM_ICON, savedPath).apply()
             _state.value = _state.value.copy(customIconPath = savedPath)
+            if (!previousPath.isNullOrBlank() && previousPath != savedPath) {
+                runCatching { File(previousPath).delete() }
+            }
             savedPath
         }
     }

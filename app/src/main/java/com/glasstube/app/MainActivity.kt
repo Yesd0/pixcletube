@@ -337,18 +337,20 @@ private fun GlassTubeRoot(
     var isSearchChromeVisible by remember { mutableStateOf(true) }
 
     // Smoothly auto-hide top bar and bottom dock after deliberate scroll down; return gently on scroll up
-    LaunchedEffect(homeListState, selectedTab) {
-        if (selectedTab != AppTab.HOME) {
+    LaunchedEffect(homeListState, selectedTab, homeState.videos.size, homeState.isLoading) {
+        if (selectedTab != AppTab.HOME || homeState.isLoading || homeState.videos.isEmpty()) {
             isHomeChromeVisible = true
             return@LaunchedEffect
         }
+        val hideThresholdPx = with(density) { 72.dp.roundToPx() }
+        val showThresholdPx = with(density) { 32.dp.roundToPx() }
         var prevIndex = homeListState.firstVisibleItemIndex
         var prevOffset = homeListState.firstVisibleItemScrollOffset
         var accumDelta = 0
         snapshotFlow {
             homeListState.firstVisibleItemIndex to homeListState.firstVisibleItemScrollOffset
         }.collect { (index, offset) ->
-            if (index == 0 && offset < 120) {
+            if (index == 0 && offset < hideThresholdPx) {
                 isHomeChromeVisible = true
                 accumDelta = 0
                 prevIndex = index
@@ -356,8 +358,8 @@ private fun GlassTubeRoot(
                 return@collect
             }
             val dy = when {
-                index > prevIndex -> 120
-                index < prevIndex -> -120
+                index > prevIndex -> hideThresholdPx
+                index < prevIndex -> -showThresholdPx
                 else -> offset - prevOffset
             }
             prevIndex = index
@@ -366,10 +368,10 @@ private fun GlassTubeRoot(
                 accumDelta = 0
             }
             accumDelta += dy
-            if (accumDelta > 96) {
+            if (accumDelta > hideThresholdPx) {
                 isHomeChromeVisible = false
                 accumDelta = 0
-            } else if (accumDelta < -64) {
+            } else if (accumDelta < -showThresholdPx) {
                 isHomeChromeVisible = true
                 accumDelta = 0
             }
@@ -519,6 +521,7 @@ private fun GlassTubeRoot(
                         !accountState.isYouTubeSignInOpen &&
                         !searchState.isOpen &&
                         !isSettingsOpen &&
+                        activePlaylist == null &&
                         shortCommentsUrl == null
                     ShortsScreen(
                         items = shortsState.items,
@@ -589,7 +592,7 @@ private fun GlassTubeRoot(
 
         val isFullModalOpen = isSettingsOpen || accountState.isOpen || activePlaylist != null
         val hideDockForScroll = (selectedTab == AppTab.HOME && !searchState.isOpen && !channelState.isOpen && !isHomeChromeVisible) ||
-            (searchState.isOpen && !isSearchChromeVisible)
+            (searchState.isOpen && !channelState.isOpen && !isSearchChromeVisible)
         val showBottomDock = !accountState.isYouTubeSignInOpen &&
             !playerState.isExpanded &&
             !(searchState.isOpen && isImeVisible) &&

@@ -37,6 +37,7 @@ import org.schabi.newpipe.extractor.channel.tabs.ChannelTabs
 import org.schabi.newpipe.extractor.search.SearchInfo
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
+import org.schabi.newpipe.extractor.stream.StreamType
 import java.util.Collections
 import java.util.LinkedHashMap
 import java.util.concurrent.ConcurrentHashMap
@@ -91,6 +92,7 @@ class ShortsRepository(
             }
         }
     )
+    private val streamCacheTimestamps = ConcurrentHashMap<String, Long>()
     private val inFlightResolutions = ConcurrentHashMap<String, CompletableDeferred<Result<ShortStreamSource>>>()
     private val resolverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile
@@ -109,16 +111,21 @@ class ShortsRepository(
 
     fun markShortSeen(videoId: String) {
         if (videoId.length != 11) return
-        synchronized(seenIdsLock) {
+        val snapshot = synchronized(seenIdsLock) {
             seenShortIds.remove(videoId)
             seenShortIds.add(videoId)
             while (seenShortIds.size > MAX_PERSISTED_SEEN) {
                 val oldest = seenShortIds.firstOrNull() ?: break
                 seenShortIds.remove(oldest)
             }
-            seenPrefs.edit()
-                .putString(KEY_SEEN_IDS, seenShortIds.joinToString(","))
-                .apply()
+            seenShortIds.joinToString(",")
+        }
+        resolverScope.launch {
+            runCatching {
+                seenPrefs.edit()
+                    .putString(KEY_SEEN_IDS, snapshot)
+                    .apply()
+            }
         }
     }
 
@@ -213,7 +220,7 @@ class ShortsRepository(
                     val topic = activeQueryPool[safeIdx]
                     val handler = service.searchQHFactory.fromQuery(topic, emptyList(), "")
 
-                    val searchItems = runCatching {
+                    val searchItems = try {
                         if (nPage == null) {
                             val info = SearchInfo.getInfo(service, handler)
                             nPage = info.nextPage
@@ -223,9 +230,17 @@ class ShortsRepository(
                             nPage = more.nextPage
                             more.items.orEmpty()
                         }
-                    }.getOrDefault(emptyList())
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        throw ce
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
 
                     val streamResults = searchItems.filterIsInstance<StreamInfoItem>()
+                        .filterNot {
+                            it.streamType == StreamType.LIVE_STREAM ||
+                                it.streamType == StreamType.AUDIO_LIVE_STREAM
+                        }
                     val strictShorts = streamResults.filter { item ->
                         val rawUrl = item.url.orEmpty()
                         item.isShortFormContent || rawUrl.contains("/shorts/") || item.duration in 1L..95L
@@ -233,7 +248,7 @@ class ShortsRepository(
                     val chosenResults = if (strictShorts.isNotEmpty()) {
                         strictShorts
                     } else {
-                        streamResults.filter { it.duration in 1L..180L || it.duration <= 0L }.take(12)
+                        streamResults.filter { it.duration in 1L..180L }.take(12)
                     }
 
                     chosenResults.forEach { item ->
@@ -308,23 +323,34 @@ class ShortsRepository(
     }
 
     private fun resolvePersonalizedShortCard(videoId: String): ShortItem? {
-        return runCatching {
-            val vr = executeInnertubePlayerWithMeta(
-                req = buildVrRequest(videoId),
-                ua = VR_UA,
-                videoId = videoId
-            ) ?: executeInnertubePlayerWithMeta(
-                req = buildIosRequest(videoId),
-                ua = IOS_UA,
-                videoId = videoId
-            ) ?: return@runCatching null
+        return try {
+            val vr = runCatching {
+                executeInnertubePlayerWithMeta(
+                    req = buildVrRequest(videoId),
+                    ua = VR_UA,
+                    videoId = videoId
+                )
+            }.getOrNull()?.takeIf { it.second != null }
 
-            val (item, source) = vr
+            val picked = vr ?: runCatching {
+                executeInnertubePlayerWithMeta(
+                    req = buildIosRequest(videoId),
+                    ua = IOS_UA,
+                    videoId = videoId
+                )
+            }.getOrNull()?.takeIf { it.second != null } ?: return null
+
+            val (item, source) = picked
             if (source != null) {
                 streamCache[videoId] = source
+                streamCacheTimestamps[videoId] = System.currentTimeMillis()
             }
             item
-        }.getOrNull()
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun fetchChannelShortsTab(channelUrl: String): List<ShortItem> {
@@ -384,24 +410,44 @@ class ShortsRepository(
         videoId: String,
         preferredAudioCode: String = "default"
     ): Result<ShortStreamSource> {
-        streamCache[videoId]?.let { cached ->
-            return Result.success(applyPreferredAudio(cached, preferredAudioCode))
+        val now = System.currentTimeMillis()
+        val cachedAt = streamCacheTimestamps[videoId] ?: 0L
+        if (now - cachedAt < STREAM_CACHE_TTL_MS) {
+            streamCache[videoId]?.let { cached ->
+                return Result.success(applyPreferredAudio(cached, preferredAudioCode))
+            }
+        } else {
+            streamCache.remove(videoId)
+            streamCacheTimestamps.remove(videoId)
         }
 
         val deferred = inFlightResolutions.computeIfAbsent(videoId) {
             val d = CompletableDeferred<Result<ShortStreamSource>>()
             resolverScope.launch {
-                val resolvedResult = runCatching {
-                    // Fast path 1: ANDROID_VR Innertube JSON (~150-350ms, no HTML scrape or JS decipher)
-                    runCatching { resolveViaInnertubeVr(videoId) }.getOrNull()?.let { return@runCatching it }
-                    // Fast path 2: IOS Innertube JSON (~150-350ms fallback)
-                    runCatching { resolveViaInnertubeIos(videoId) }.getOrNull()?.let { return@runCatching it }
-                    // Slow reliable fallback: NewPipe HTML/JS extraction only if both Innertube clients fail
-                    resolveViaNewPipeWatch(videoId)
+                try {
+                    val resolvedResult = runCatching {
+                        // Fast path 1: ANDROID_VR Innertube JSON (~150-350ms)
+                        runCatching { resolveViaInnertubeVr(videoId) }.getOrNull()?.let { return@runCatching it }
+                        // Fast path 2: IOS Innertube JSON (~150-350ms fallback)
+                        runCatching { resolveViaInnertubeIos(videoId) }.getOrNull()?.let { return@runCatching it }
+                        // Reliable fallback: NewPipe HTML/JS extraction
+                        resolveViaNewPipeWatch(videoId)
+                    }
+                    resolvedResult.onSuccess {
+                        streamCache[videoId] = it
+                        streamCacheTimestamps[videoId] = System.currentTimeMillis()
+                    }
+                    d.complete(resolvedResult)
+                } catch (t: Throwable) {
+                    if (!d.isCompleted) {
+                        d.complete(Result.failure(t))
+                    }
+                } finally {
+                    if (!d.isCompleted) {
+                        d.complete(Result.failure(IllegalStateException("Short stream resolution aborted")))
+                    }
+                    inFlightResolutions.remove(videoId, d)
                 }
-                resolvedResult.onSuccess { streamCache[videoId] = it }
-                d.complete(resolvedResult)
-                inFlightResolutions.remove(videoId, d)
             }
             d
         }
@@ -439,18 +485,22 @@ class ShortsRepository(
 
     fun invalidateCachedStream(videoId: String) {
         streamCache.remove(videoId)
+        streamCacheTimestamps.remove(videoId)
     }
 
     fun clearStreamCache() {
         streamCache.clear()
+        streamCacheTimestamps.clear()
     }
 
     fun pickAutoQualityOption(options: List<VideoStreamOption>): VideoStreamOption? {
         if (options.isEmpty()) return null
         val maxH = estimateAutoMaxHeight()
-        return options.filter { it.height in 1..maxH }.maxByOrNull { it.height }
-            ?: options.minByOrNull { it.height }
-            ?: options.firstOrNull()
+        val sdrPool = options.filterNot { it.isHdr }.ifEmpty { options }
+        val hwPool = sdrPool.filter { CodecSupportHelper.codecPriority(it.codec) >= 3 }.ifEmpty { sdrPool }
+        return hwPool.filter { it.height in 1..maxH }.maxByOrNull { it.height }
+            ?: hwPool.minByOrNull { it.height }
+            ?: sdrPool.firstOrNull()
     }
 
     private fun estimateAutoMaxHeight(): Int {
@@ -514,12 +564,19 @@ class ShortsRepository(
             )
             .distinctBy { it.trackKey }
 
-        val videoOptions = (info.videoOnlyStreams.orEmpty() + info.videoStreams.orEmpty())
+        val videoOptionsRaw = (info.videoOnlyStreams.orEmpty() + info.videoStreams.orEmpty())
             .filter { it.isUrl && it.content.isNotBlank() }
-            .map { stream ->
+            .mapNotNull { stream ->
                 val res = stream.resolution.orEmpty()
                 val height = Regex("(\\d+)").find(res)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
                 val codec = stream.codec.orEmpty()
+                val isHdr = CodecSupportHelper.isHdrStream(stream.itag, codec, res)
+                if (isHdr && (!CodecSupportHelper.canPlayHdr() || !CodecSupportHelper.hdrCodecSupported(codec))) {
+                    return@mapNotNull null
+                }
+                if (!isHdr && codec.contains("av01", ignoreCase = true) && !CodecSupportHelper.hasHardwareAv1) {
+                    return@mapNotNull null
+                }
                 val rawFormat = stream.format?.name ?: "MP4"
                 val readableCodec = CodecSupportHelper.readableCodec(codec, rawFormat)
                 val label = res.ifBlank { if (height > 0) "${height}p" else "Auto" }
@@ -533,9 +590,15 @@ class ShortsRepository(
                     mimeType = stream.format?.mimeType ?: "video/mp4",
                     url = stream.content,
                     isVideoOnly = stream.isVideoOnly,
-                    bitrate = stream.bitrate
+                    bitrate = stream.bitrate,
+                    isHdr = isHdr
                 )
             }
+        val videoOptions = (if (audioOptions.isEmpty() && videoOptionsRaw.any { !it.isVideoOnly }) {
+            videoOptionsRaw.filter { !it.isVideoOnly }
+        } else {
+            videoOptionsRaw
+        })
             .sortedWith(
                 compareByDescending<VideoStreamOption> { CodecSupportHelper.codecPriority(it.codec) >= 3 }
                     .thenByDescending { it.height in 1..1080 }
@@ -710,13 +773,18 @@ class ShortsRepository(
             val bitrate = f.optInt("bitrate", 0)
 
             if (cleanMime.startsWith("video/")) {
-                if (codecs.contains("av01", ignoreCase = true) || mime.contains("av01", ignoreCase = true)) {
-                    return
-                }
                 val h = f.optInt("height", 0)
                 val fps = f.optInt("fps", 30)
                 val label = f.optString("qualityLabel").ifBlank {
                     if (h > 0) "${h}p" else "Auto"
+                }
+                val transfer = f.optJSONObject("colorInfo")?.optString("transferCharacteristics").orEmpty()
+                val isHdr = CodecSupportHelper.isHdrStream(itag, codecs, label, transfer)
+                if (isHdr && (!CodecSupportHelper.canPlayHdr() || !CodecSupportHelper.hdrCodecSupported(codecs))) {
+                    return
+                }
+                if (!isHdr && (codecs.contains("av01", ignoreCase = true) || mime.contains("av01", ignoreCase = true)) && !CodecSupportHelper.hasHardwareAv1) {
+                    return
                 }
                 val rawFormat = if (cleanMime.contains("webm")) "WebM" else "MP4"
                 val readableCodec = CodecSupportHelper.readableCodec(codecs, rawFormat)
@@ -730,7 +798,8 @@ class ShortsRepository(
                     mimeType = cleanMime.ifBlank { "video/mp4" },
                     url = url,
                     isVideoOnly = isVideoOnly,
-                    bitrate = bitrate
+                    bitrate = bitrate,
+                    isHdr = isHdr
                 )
             } else if (cleanMime.startsWith("audio/")) {
                 val trackObj = f.optJSONObject("audioTrack")
@@ -786,7 +855,11 @@ class ShortsRepository(
             )
             .distinctBy { it.trackKey }
 
-        val videoOptions = videoRaw
+        val videoOptions = (if (audioOptions.isEmpty() && videoRaw.any { !it.isVideoOnly }) {
+            videoRaw.filter { !it.isVideoOnly }
+        } else {
+            videoRaw
+        })
             .sortedWith(
                 compareByDescending<VideoStreamOption> { CodecSupportHelper.codecPriority(it.codec) >= 3 }
                     .thenByDescending { it.height in 1..1080 }
@@ -873,6 +946,7 @@ class ShortsRepository(
         private const val PREFS_SEEN_SHORTS = "shorts_history_prefs"
         private const val KEY_SEEN_IDS = "seen_ids_csv"
         private const val MAX_PERSISTED_SEEN = 350
+        private const val STREAM_CACHE_TTL_MS = 15L * 60L * 1000L
 
         private const val IOS_UA =
             "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"

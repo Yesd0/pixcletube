@@ -27,17 +27,18 @@ import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
 @OptIn(UnstableApi::class)
 class StreamMediaSourceFactory(context: Context) : MediaSource.Factory {
 
-    private val okHttpDataSourceFactory = OkHttpDataSource.Factory(HttpClientProvider.sharedClient)
-        .setUserAgent(OkHttpDownloader.DEFAULT_USER_AGENT)
+    private var drmSessionManagerProvider: DrmSessionManagerProvider? = null
+    private var loadErrorHandlingPolicy: LoadErrorHandlingPolicy? = null
 
-    // Dedicated client used only for HLS/DASH live manifests so normal VOD playback stays untouched.
-    private val liveManifestHttpClient = HttpClientProvider.sharedClient.newBuilder()
+    private val streamingHttpClient = HttpClientProvider.streamingClient.newBuilder()
         .addInterceptor { chain ->
             val orig = chain.request()
             val urlStr = orig.url.toString()
             val builder = orig.newBuilder()
             if (YoutubeParsingHelper.isVisionOsStreamingUrl(urlStr)) {
                 builder.header("User-Agent", YoutubeParsingHelper.getVisionOsUserAgent(null))
+            } else if (orig.header("User-Agent").isNullOrBlank()) {
+                builder.header("User-Agent", OkHttpDownloader.DEFAULT_USER_AGENT)
             }
             if (YoutubeParsingHelper.isWebStreamingUrl(urlStr)) {
                 builder
@@ -48,7 +49,11 @@ class StreamMediaSourceFactory(context: Context) : MediaSource.Factory {
         }
         .build()
 
-    private val liveManifestDataFactory = OkHttpDataSource.Factory(liveManifestHttpClient)
+    private val okHttpDataSourceFactory = OkHttpDataSource.Factory(streamingHttpClient)
+        .setUserAgent(OkHttpDownloader.DEFAULT_USER_AGENT)
+
+    private val liveManifestDataFactory = OkHttpDataSource.Factory(streamingHttpClient)
+        .setUserAgent(OkHttpDownloader.DEFAULT_USER_AGENT)
 
     private val chunkedHttpFactory = ChunkedRangeDataSource.Factory(okHttpDataSourceFactory)
     private val localDataSourceFactory = DefaultDataSource.Factory(context.applicationContext)
@@ -59,6 +64,7 @@ class StreamMediaSourceFactory(context: Context) : MediaSource.Factory {
     override fun setDrmSessionManagerProvider(
         drmSessionManagerProvider: DrmSessionManagerProvider
     ): MediaSource.Factory {
+        this.drmSessionManagerProvider = drmSessionManagerProvider
         remoteDefaultFactory.setDrmSessionManagerProvider(drmSessionManagerProvider)
         localDefaultFactory.setDrmSessionManagerProvider(drmSessionManagerProvider)
         return this
@@ -67,6 +73,7 @@ class StreamMediaSourceFactory(context: Context) : MediaSource.Factory {
     override fun setLoadErrorHandlingPolicy(
         loadErrorHandlingPolicy: LoadErrorHandlingPolicy
     ): MediaSource.Factory {
+        this.loadErrorHandlingPolicy = loadErrorHandlingPolicy
         remoteDefaultFactory.setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
         localDefaultFactory.setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
         return this
@@ -90,31 +97,39 @@ class StreamMediaSourceFactory(context: Context) : MediaSource.Factory {
         val activeDataFactory = if (isLocal) localDataSourceFactory else chunkedHttpFactory
         val activeDefaultFactory = if (isLocal) localDefaultFactory else remoteDefaultFactory
 
+        fun progressiveFactory(): ProgressiveMediaSource.Factory {
+            return ProgressiveMediaSource.Factory(activeDataFactory).apply {
+                drmSessionManagerProvider?.let(::setDrmSessionManagerProvider)
+                loadErrorHandlingPolicy?.let(::setLoadErrorHandlingPolicy)
+            }
+        }
+
         if (audioOnly && !audioUrl.isNullOrBlank()) {
             val audioMediaItem = mediaItem.buildUpon().setUri(Uri.parse(audioUrl)).build()
-            return ProgressiveMediaSource.Factory(activeDataFactory)
-                .createMediaSource(audioMediaItem)
+            return progressiveFactory().createMediaSource(audioMediaItem)
         }
 
         if (!isLocal && isDash && !videoUrl.isNullOrBlank()) {
             val dashMediaItem = mediaItem.buildUpon().setUri(Uri.parse(videoUrl)).build()
-            return DashMediaSource.Factory(liveManifestDataFactory)
-                .createMediaSource(dashMediaItem)
+            return DashMediaSource.Factory(liveManifestDataFactory).apply {
+                drmSessionManagerProvider?.let(::setDrmSessionManagerProvider)
+                loadErrorHandlingPolicy?.let(::setLoadErrorHandlingPolicy)
+            }.createMediaSource(dashMediaItem)
         }
 
         if (!isLocal && isHls && !videoUrl.isNullOrBlank()) {
             val hlsMediaItem = mediaItem.buildUpon().setUri(Uri.parse(videoUrl)).build()
-            return HlsMediaSource.Factory(liveManifestDataFactory)
-                .createMediaSource(hlsMediaItem)
+            return HlsMediaSource.Factory(liveManifestDataFactory).apply {
+                drmSessionManagerProvider?.let(::setDrmSessionManagerProvider)
+                loadErrorHandlingPolicy?.let(::setLoadErrorHandlingPolicy)
+            }.createMediaSource(hlsMediaItem)
         }
 
         if (!videoUrl.isNullOrBlank() && !audioUrl.isNullOrBlank()) {
             val videoMediaItem = mediaItem.buildUpon().setUri(Uri.parse(videoUrl)).build()
             val audioMediaItem = mediaItem.buildUpon().setUri(Uri.parse(audioUrl)).build()
-            val videoSource = ProgressiveMediaSource.Factory(activeDataFactory)
-                .createMediaSource(videoMediaItem)
-            val audioSource = ProgressiveMediaSource.Factory(activeDataFactory)
-                .createMediaSource(audioMediaItem)
+            val videoSource = progressiveFactory().createMediaSource(videoMediaItem)
+            val audioSource = progressiveFactory().createMediaSource(audioMediaItem)
             return MergingMediaSource(true, videoSource, audioSource)
         }
 

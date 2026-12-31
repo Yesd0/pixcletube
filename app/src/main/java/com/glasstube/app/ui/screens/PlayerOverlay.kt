@@ -622,9 +622,10 @@ fun ExpandedPlayerScreen(
                     .onSizeChanged { stageSize = it }
                     .pointerInput(state.isInPipMode) {
                         if (state.isInPipMode) return@pointerInput
-                        // Reliable Hold-2x: activates after long-press timeout, GUARANTEED revert on finger release.
+                        // Reliable Hold-2x on Main pass so HUD buttons, scrubber, and Up-Next tray keep touch priority.
                         awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val down = awaitFirstDown(requireUnconsumed = true, pass = PointerEventPass.Main)
+                            if (latestShowLandscapeUpNext) return@awaitEachGesture
                             val startPos = down.position
                             var holdActivated = false
                             val savedSpeed = latestPlaybackSpeed
@@ -636,11 +637,11 @@ fun ExpandedPlayerScreen(
                                 while (System.currentTimeMillis() < deadline && !cancelled) {
                                     val remaining = (deadline - System.currentTimeMillis()).coerceAtLeast(1L)
                                     val event = withTimeoutOrNull(remaining) {
-                                        awaitPointerEvent(PointerEventPass.Initial)
+                                        awaitPointerEvent(PointerEventPass.Main)
                                     } ?: break
 
                                     val pressedCount = event.changes.count { it.pressed }
-                                    if (pressedCount != 1) {
+                                    if (pressedCount != 1 || event.changes.any { it.isConsumed }) {
                                         cancelled = true
                                         break
                                     }
@@ -653,13 +654,13 @@ fun ExpandedPlayerScreen(
                                     }
                                 }
 
-                                if (!cancelled) {
+                                if (!cancelled && !latestShowLandscapeUpNext) {
                                     holdActivated = true
                                     isHold2xActive = true
                                     onSetPlaybackSpeed(2.0f)
 
                                     while (true) {
-                                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                                        val event = awaitPointerEvent(PointerEventPass.Main)
                                         if (event.changes.none { it.pressed }) {
                                             break
                                         }
@@ -888,8 +889,9 @@ fun ExpandedPlayerScreen(
                                 view.keepScreenOn = state.isPlaying
                             },
                             onRelease = { oldView ->
-                                if (playerViewRef !== oldView) {
-                                    oldView.player = null
+                                oldView.player = null
+                                if (playerViewRef === oldView) {
+                                    playerViewRef = null
                                 }
                             },
                             modifier = Modifier

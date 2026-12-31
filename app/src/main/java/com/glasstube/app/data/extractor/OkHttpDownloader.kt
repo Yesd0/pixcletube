@@ -1,6 +1,7 @@
 package com.glasstube.app.data.extractor
 
 import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -18,14 +19,34 @@ import java.util.concurrent.TimeUnit
  */
 object HttpClientProvider {
     val sharedClient: OkHttpClient by lazy {
+        val dispatcher = Dispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = 20
+        }
         OkHttpClient.Builder()
-            .connectionPool(ConnectionPool(12, 5, TimeUnit.MINUTES))
+            .dispatcher(dispatcher)
+            .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
             .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
             .writeTimeout(25, TimeUnit.SECONDS)
+            .callTimeout(35, TimeUnit.SECONDS)
             .followRedirects(true)
             .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    /** Dedicated streaming client without callTimeout so long Range downloads never cut off mid-chunk. */
+    val streamingClient: OkHttpClient by lazy {
+        val dispatcher = Dispatcher().apply {
+            maxRequests = 48
+            maxRequestsPerHost = 16
+        }
+        sharedClient.newBuilder()
+            .dispatcher(dispatcher)
+            .callTimeout(0, TimeUnit.SECONDS)
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
             .build()
     }
 }
@@ -61,7 +82,11 @@ class OkHttpDownloader(
             method.equals("PATCH", ignoreCase = true)
 
         if (requiresBody) {
-            val contentType = headers["Content-Type"]?.firstOrNull()?.toMediaTypeOrNull()
+            val contentType = headers.entries
+                .firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }
+                ?.value
+                ?.firstOrNull()
+                ?.toMediaTypeOrNull()
             val body = (dataToSend ?: ByteArray(0)).toRequestBody(contentType)
             okRequestBuilder.method(method, body)
         } else {

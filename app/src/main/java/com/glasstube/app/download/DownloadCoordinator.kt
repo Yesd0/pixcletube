@@ -42,6 +42,7 @@ class DownloadCoordinator(
     private val appContext = context.applicationContext
     private val workManager = WorkManager.getInstance(appContext)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val opVersions = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
 
     fun enqueueVideoDownload(
         details: VideoDetails,
@@ -77,7 +78,9 @@ class DownloadCoordinator(
             "m4a"
         }
 
+        val version = opVersions.computeIfAbsent(details.url) { java.util.concurrent.atomic.AtomicLong(0L) }.incrementAndGet()
         scope.launch {
+            if (opVersions[details.url]?.get() != version) return@launch
             downloadDao.upsert(
                 DownloadEntity(
                     videoUrl = details.url,
@@ -125,6 +128,7 @@ class DownloadCoordinator(
     }
 
     fun deleteDownload(download: DownloadEntity) {
+        opVersions.computeIfAbsent(download.videoUrl) { java.util.concurrent.atomic.AtomicLong(0L) }.incrementAndGet()
         workManager.cancelUniqueWork(workNameFor(download.videoUrl))
         scope.launch {
             download.localVideoPath?.let { File(it).delete() }
@@ -153,7 +157,7 @@ class DownloadCoordinator(
                         Triple(f, f.extension.ifBlank { "m4a" }, true)
                     }
                     aFile != null && vFile.extension.equals("mp4", true) && aFile.extension.equals("m4a", true) -> {
-                        val outTemp = File(appContext.cacheDir, "${safeTitle}_export.mp4")
+                        val outTemp = File.createTempFile("pixcle_export_", ".mp4", appContext.cacheDir)
                         val muxedOk = muxVideoAndAudio(vFile, aFile, outTemp)
                         if (muxedOk && outTemp.exists() && outTemp.length() > 0L) {
                             tempMuxed = outTemp
@@ -250,11 +254,16 @@ class DownloadCoordinator(
             audioExtractor.selectTrack(aTrackIdx)
 
             muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            val outVTrack = muxer.addTrack(videoExtractor.getTrackFormat(vTrackIdx))
-            val outATrack = muxer.addTrack(audioExtractor.getTrackFormat(aTrackIdx))
+            val vFmt = videoExtractor.getTrackFormat(vTrackIdx)
+            val aFmt = audioExtractor.getTrackFormat(aTrackIdx)
+            val outVTrack = muxer.addTrack(vFmt)
+            val outATrack = muxer.addTrack(aFmt)
             muxer.start()
 
-            val buffer = ByteBuffer.allocate(512 * 1024)
+            val vMax = if (vFmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) vFmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) else 0
+            val aMax = if (aFmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) aFmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) else 0
+            val bufferSize = maxOf(2 * 1024 * 1024, vMax, aMax)
+            val buffer = ByteBuffer.allocate(bufferSize)
             val info = MediaCodec.BufferInfo()
 
             while (true) {

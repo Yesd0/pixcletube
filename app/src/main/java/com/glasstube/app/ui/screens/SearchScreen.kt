@@ -189,8 +189,8 @@ fun SearchScreen(
         }
     }
 
-    LaunchedEffect(shouldLoadMore, state.videos.size, state.nextPage, state.isLoading, state.isLoadingMore) {
-        if (shouldLoadMore && !state.activeQuery.isNullOrBlank() && !state.isLoading && !state.isLoadingMore) {
+    LaunchedEffect(shouldLoadMore, state.videos.size, state.activeQuery, state.isLoading) {
+        if (shouldLoadMore && !state.activeQuery.isNullOrBlank() && state.videos.isNotEmpty() && !state.isLoading && !state.isLoadingMore) {
             onLoadMore()
         }
     }
@@ -213,13 +213,15 @@ fun SearchScreen(
             onChromeVisibilityChanged(true)
             return@LaunchedEffect
         }
+        val hideThresholdPx = with(density) { 72.dp.roundToPx() }
+        val showThresholdPx = with(density) { 32.dp.roundToPx() }
         var prevIndex = resultsListState.firstVisibleItemIndex
         var prevOffset = resultsListState.firstVisibleItemScrollOffset
         var accumDelta = 0
         snapshotFlow {
             resultsListState.firstVisibleItemIndex to resultsListState.firstVisibleItemScrollOffset
         }.collect { (index, offset) ->
-            if (index == 0 && offset < 120) {
+            if (index == 0 && offset < hideThresholdPx) {
                 isHeaderVisible = true
                 onChromeVisibilityChanged(true)
                 accumDelta = 0
@@ -228,8 +230,8 @@ fun SearchScreen(
                 return@collect
             }
             val dy = when {
-                index > prevIndex -> 120
-                index < prevIndex -> -120
+                index > prevIndex -> hideThresholdPx
+                index < prevIndex -> -showThresholdPx
                 else -> offset - prevOffset
             }
             prevIndex = index
@@ -238,11 +240,11 @@ fun SearchScreen(
                 accumDelta = 0
             }
             accumDelta += dy
-            if (accumDelta > 96) {
+            if (accumDelta > hideThresholdPx) {
                 isHeaderVisible = false
                 onChromeVisibilityChanged(false)
                 accumDelta = 0
-            } else if (accumDelta < -64) {
+            } else if (accumDelta < -showThresholdPx) {
                 isHeaderVisible = true
                 onChromeVisibilityChanged(true)
                 accumDelta = 0

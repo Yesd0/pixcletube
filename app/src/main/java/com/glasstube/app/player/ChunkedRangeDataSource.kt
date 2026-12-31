@@ -15,6 +15,7 @@ import java.util.concurrent.Future
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Splits unbounded HTTP reads on YouTube CDN streams into 4 MB HTTP Range chunks with
@@ -38,6 +39,7 @@ class ChunkedRangeDataSource(
     private var inMemoryChunk: ByteArray? = null
     private var inMemoryOffset = 0
     private var prefetchFuture: Future<ByteArray?>? = null
+    private val prefetchSourceRef = AtomicReference<DataSource?>(null)
 
     override fun addTransferListener(transferListener: TransferListener) {
         upstream.addTransferListener(transferListener)
@@ -72,21 +74,37 @@ class ChunkedRangeDataSource(
         currentChunkRequestedLen = chunkLen
         currentChunkBytesRead = 0L
 
-        val contentRangeTotal = parseContentRangeTotal(upstream.responseHeaders)
+        val contentRange = parseContentRange(upstream.responseHeaders)
         val returnLength: Long = when {
-            contentRangeTotal > 0L -> {
-                if (requestedEndPosition == C.LENGTH_UNSET.toLong() || contentRangeTotal < requestedEndPosition) {
-                    requestedEndPosition = contentRangeTotal
+            contentRange != null -> {
+                val (rangeStart, rangeEnd, total) = contentRange
+                if (total > 0L && (requestedEndPosition == C.LENGTH_UNSET.toLong() || total < requestedEndPosition)) {
+                    requestedEndPosition = total
                 }
-                (requestedEndPosition - dataSpec.position).coerceAtLeast(0L)
+                val actualChunkLen = (rangeEnd - rangeStart + 1L).coerceAtLeast(0L)
+                if (actualChunkLen > 0L) {
+                    currentChunkRequestedLen = actualChunkLen
+                }
+                if (requestedEndPosition != C.LENGTH_UNSET.toLong()) {
+                    (requestedEndPosition - dataSpec.position).coerceAtLeast(0L)
+                } else {
+                    dataSpec.length
+                }
             }
 
-            upstreamLen != C.LENGTH_UNSET.toLong() && upstreamLen > chunkLen -> {
+            // Server ignored Range and returned 200 OK full/chunked body: disable chunking to prevent OOM & duplicate bytes.
+            upstreamLen == C.LENGTH_UNSET.toLong() -> {
                 chunkingActive = false
                 return upstreamLen
             }
 
-            upstreamLen != C.LENGTH_UNSET.toLong() && upstreamLen < chunkLen -> {
+            upstreamLen > chunkLen -> {
+                chunkingActive = false
+                return upstreamLen
+            }
+
+            upstreamLen < chunkLen -> {
+                currentChunkRequestedLen = upstreamLen
                 requestedEndPosition = dataSpec.position + upstreamLen
                 upstreamLen
             }
@@ -177,10 +195,13 @@ class ChunkedRangeDataSource(
         prefetchFuture = null
         if (future != null) {
             val prefetched = runCatching { future.get(PREFETCH_WAIT_TIMEOUT_SEC, TimeUnit.SECONDS) }
-                .onFailure { future.cancel(true) }
+                .onFailure {
+                    future.cancel(true)
+                    runCatching { prefetchSourceRef.getAndSet(null)?.close() }
+                }
                 .getOrNull()
-            if (prefetched != null) {
-                if (prefetched.isEmpty()) return false
+            if (prefetched != null && prefetched.isNotEmpty()) {
+                runCatching { upstream.close() }
                 inMemoryChunk = prefetched
                 inMemoryOffset = 0
                 currentChunkRequestedLen = prefetched.size.toLong()
@@ -193,11 +214,7 @@ class ChunkedRangeDataSource(
             }
         }
 
-        try {
-            upstream.close()
-        } catch (_: IOException) {
-            // Ignore close failure before opening next chunk
-        }
+        runCatching { upstream.close() }
 
         val chunkLen = computeChunkLength(nextPosition)
         if (chunkLen <= 0L) return false
@@ -209,12 +226,24 @@ class ChunkedRangeDataSource(
 
         return try {
             val len = upstream.open(nextSpec)
-            currentChunkRequestedLen = chunkLen
+            val contentRange = parseContentRange(upstream.responseHeaders)
+            val actualLen = when {
+                contentRange != null -> {
+                    val (rStart, rEnd, total) = contentRange
+                    if (total > 0L && (requestedEndPosition == C.LENGTH_UNSET.toLong() || total < requestedEndPosition)) {
+                        requestedEndPosition = total
+                    }
+                    (rEnd - rStart + 1L).coerceAtLeast(0L)
+                }
+                len > 0L -> len
+                else -> chunkLen
+            }
+            currentChunkRequestedLen = actualLen
             currentChunkBytesRead = 0L
-            if (len == 0L) {
+            if (actualLen == 0L || len == 0L) {
                 false
             } else {
-                val nextStart = nextPosition + chunkLen
+                val nextStart = nextPosition + actualLen
                 if (shouldPrefetch(nextStart)) {
                     startPrefetch(spec, nextStart, computeChunkLength(nextStart))
                 }
@@ -227,23 +256,31 @@ class ChunkedRangeDataSource(
 
     private fun startPrefetch(spec: DataSpec, startPos: Long, len: Long) {
         if (len <= 0L) return
-        val subSpec = spec.buildUpon().setPosition(startPos).setLength(len).build()
+        val maxBytes = len.coerceAtMost(CHUNK_SIZE_BYTES).toInt()
+        val subSpec = spec.buildUpon().setPosition(startPos).setLength(maxBytes.toLong()).build()
         prefetchFuture = runCatching {
             prefetchExecutor.submit(Callable<ByteArray?> {
                 val ds = upstreamFactory.createDataSource()
+                prefetchSourceRef.set(ds)
                 try {
                     ds.open(subSpec)
-                    val out = ByteArrayOutputStream(len.toInt().coerceAtLeast(64 * 1024))
+                    val out = ByteArrayOutputStream(maxBytes.coerceAtLeast(64 * 1024))
                     val buf = ByteArray(64 * 1024)
-                    while (!Thread.currentThread().isInterrupted) {
-                        val r = ds.read(buf, 0, buf.size)
+                    var remaining = maxBytes
+                    while (!Thread.currentThread().isInterrupted && remaining > 0) {
+                        val toRead = minOf(buf.size, remaining)
+                        val r = ds.read(buf, 0, toRead)
                         if (r == C.RESULT_END_OF_INPUT) break
-                        if (r > 0) out.write(buf, 0, r)
+                        if (r > 0) {
+                            out.write(buf, 0, r)
+                            remaining -= r
+                        }
                     }
                     if (Thread.currentThread().isInterrupted) null else out.toByteArray()
                 } catch (_: Exception) {
                     null
                 } finally {
+                    prefetchSourceRef.compareAndSet(ds, null)
                     runCatching { ds.close() }
                 }
             })
@@ -253,6 +290,7 @@ class ChunkedRangeDataSource(
     private fun cancelPrefetch() {
         prefetchFuture?.cancel(true)
         prefetchFuture = null
+        runCatching { prefetchSourceRef.getAndSet(null)?.close() }
     }
 
     private fun shouldPrefetch(position: Long): Boolean {
@@ -267,15 +305,16 @@ class ChunkedRangeDataSource(
         }
     }
 
-    private fun parseContentRangeTotal(headers: Map<String, List<String>>): Long {
+    private fun parseContentRange(headers: Map<String, List<String>>): Triple<Long, Long, Long>? {
         val header = headers.entries.firstOrNull {
             it.key.equals("Content-Range", ignoreCase = true)
-        }?.value?.firstOrNull() ?: return -1L
-
-        val slashIndex = header.lastIndexOf('/')
-        if (slashIndex == -1 || slashIndex == header.length - 1) return -1L
-        val totalPart = header.substring(slashIndex + 1).trim()
-        return totalPart.toLongOrNull() ?: -1L
+        }?.value?.firstOrNull() ?: return null
+        val match = CONTENT_RANGE_REGEX.find(header) ?: return null
+        val start = match.groupValues[1].toLongOrNull() ?: return null
+        val end = match.groupValues[2].toLongOrNull() ?: return null
+        val total = match.groupValues[3].toLongOrNull() ?: -1L
+        if (end < start) return null
+        return Triple(start, end, total)
     }
 
     class Factory(
@@ -289,6 +328,7 @@ class ChunkedRangeDataSource(
     companion object {
         const val CHUNK_SIZE_BYTES = 4L * 1024L * 1024L
         private const val PREFETCH_WAIT_TIMEOUT_SEC = 4L
+        private val CONTENT_RANGE_REGEX = Regex("""bytes\s+(\d+)-(\d+)/(\d+|\*)""", RegexOption.IGNORE_CASE)
         private val prefetchExecutor = ThreadPoolExecutor(
             0,
             8,
@@ -298,7 +338,7 @@ class ChunkedRangeDataSource(
             { runnable ->
                 Thread(runnable, "pixcle-prefetch").apply { isDaemon = true }
             },
-            ThreadPoolExecutor.DiscardPolicy()
+            ThreadPoolExecutor.AbortPolicy()
         )
     }
 }

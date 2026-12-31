@@ -24,6 +24,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSourceBitmapLoader
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.CacheBitmapLoader
 import androidx.media3.session.DefaultMediaNotificationProvider
@@ -61,7 +62,9 @@ class PlaybackService : MediaSessionService() {
             .setBackBuffer(10_000, true)
             .build()
 
-        val createdPlayer = ExoPlayer.Builder(this)
+        val renderersFactory = DefaultRenderersFactory(this)
+            .setEnableDecoderFallback(true)
+        val createdPlayer = ExoPlayer.Builder(this, renderersFactory)
             .setMediaSourceFactory(StreamMediaSourceFactory(this))
             .setLoadControl(loadControl)
             .setAudioAttributes(audioAttributes, true)

@@ -141,6 +141,11 @@ class RecommendationEngine(context: Context) {
 
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val lock = Any()
+    private val persistExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "pixcle-recsys-io").apply { isDaemon = true }
+    }
+    @Volatile
+    private var persistScheduled = false
 
     private val profile = UserInterestProfile()
     private var cachedPool: CachedCandidatePool? = null
@@ -663,27 +668,26 @@ class RecommendationEngine(context: Context) {
                 subscriptions = subscriptions
             )
             val scored = scoreCandidates(rawPool, snapshotProfile, extraWatchedIds, now)
-            synchronized(lock) {
-                cachedPool = CachedCandidatePool(
-                    createdAtMs = now,
-                    cacheKey = cacheKey,
-                    candidates = scored
-                )
+            if (scored.isNotEmpty()) {
+                synchronized(lock) {
+                    cachedPool = CachedCandidatePool(
+                        createdAtMs = now,
+                        cacheKey = cacheKey,
+                        candidates = scored
+                    )
+                }
             }
             scored
         }
 
         if (scoredCandidates.isEmpty()) return@coroutineScope emptyList()
 
-        val feed = rerankFeed(
+        rerankFeed(
             scoredCandidates = scoredCandidates,
             profile = snapshotProfile,
             extraWatchedIds = extraWatchedIds,
             targetCount = targetCount
         )
-
-        recordImpressions(feed.take(14))
-        feed
     }
 
     /**
@@ -858,12 +862,14 @@ class RecommendationEngine(context: Context) {
                 .distinctBy { it.video.url }
 
             val scored = scoreCandidates(rawPool, snapshotProfile, emptySet(), now)
-            synchronized(lock) {
-                cachedPool = CachedCandidatePool(
-                    createdAtMs = now,
-                    cacheKey = cacheKey,
-                    candidates = scored
-                )
+            if (scored.isNotEmpty()) {
+                synchronized(lock) {
+                    cachedPool = CachedCandidatePool(
+                        createdAtMs = now,
+                        cacheKey = cacheKey,
+                        candidates = scored
+                    )
+                }
             }
             scored
         }
@@ -891,15 +897,13 @@ class RecommendationEngine(context: Context) {
             round++
         }
 
-        val feed = rerankFeed(
+        rerankFeed(
             scoredCandidates = blended.distinctBy { it.video.url },
             profile = snapshotProfile,
             extraWatchedIds = emptySet(),
             targetCount = targetCount,
             preserveOrderWeight = true
         )
-        recordImpressions(feed.take(14))
-        feed
     }
 
     private suspend fun buildPersonalizedCandidatePool(
@@ -1312,8 +1316,12 @@ class RecommendationEngine(context: Context) {
         channelName: String
     ): String {
         val blob = "${title} ${tags.joinToString(" ")} ${description.take(120)} ${channelName}".lowercase()
+        val words = blob.split(NON_WORD_REGEX).filter { it.isNotEmpty() }.toSet()
         for ((cat, keywords) in CATEGORY_KEYWORDS) {
-            if (keywords.any { kw -> blob.contains(kw) }) return cat
+            val matched = keywords.any { kw ->
+                if (' ' in kw) blob.contains(kw) else kw in words
+            }
+            if (matched) return cat
         }
         return CATEGORY_GENERAL
     }
@@ -1463,28 +1471,40 @@ class RecommendationEngine(context: Context) {
                 profile.durationSamples = obj.optInt("durSamples", 0)
                 profile.totalSignalsCount = obj.optInt("totalSignals", 0)
                 profile.lastDecayTimestampMs = obj.optLong("lastDecayMs", System.currentTimeMillis())
+                lastBootstrapSignature = obj.optString("bootstrapSig", "")
             }
         }
     }
 
     private fun persistProfileLocked() {
-        runCatching {
-            val root = JSONObject().apply {
-                put("tags", JSONObject().apply { profile.tagWeights.forEach { (k, v) -> put(k, v) } })
-                put("categories", JSONObject().apply { profile.categoryWeights.forEach { (k, v) -> put(k, v) } })
-                put("creators", JSONObject().apply { profile.creatorWeights.forEach { (k, v) -> put(k, v) } })
-                put("impressions", JSONObject().apply { profile.unclickedImpressions.forEach { (k, v) -> put(k, v) } })
-                put("penalized", JSONArray().apply { profile.impressionPenalizedIds.forEach { put(it) } })
-                put("watched", JSONArray().apply { profile.watchedVideoIds.forEach { put(it) } })
-                put("dismissed", JSONArray().apply { profile.dismissedVideoIds.forEach { put(it) } })
-                put("interested", JSONArray().apply { profile.interestedVideoIds.forEach { put(it) } })
-                put("mutedChannels", JSONArray().apply { profile.mutedChannelKeys.forEach { put(it) } })
-                put("prefDur", profile.preferredDurationSec)
-                put("durSamples", profile.durationSamples)
-                put("totalSignals", profile.totalSignalsCount)
-                put("lastDecayMs", profile.lastDecayTimestampMs)
+        if (persistScheduled) return
+        persistScheduled = true
+        persistExecutor.execute {
+            runCatching {
+                Thread.sleep(150L)
+                val serialized = synchronized(lock) {
+                    persistScheduled = false
+                    JSONObject().apply {
+                        put("tags", JSONObject().apply { profile.tagWeights.forEach { (k, v) -> put(k, v) } })
+                        put("categories", JSONObject().apply { profile.categoryWeights.forEach { (k, v) -> put(k, v) } })
+                        put("creators", JSONObject().apply { profile.creatorWeights.forEach { (k, v) -> put(k, v) } })
+                        put("impressions", JSONObject().apply { profile.unclickedImpressions.forEach { (k, v) -> put(k, v) } })
+                        put("penalized", JSONArray().apply { profile.impressionPenalizedIds.forEach { put(it) } })
+                        put("watched", JSONArray().apply { profile.watchedVideoIds.forEach { put(it) } })
+                        put("dismissed", JSONArray().apply { profile.dismissedVideoIds.forEach { put(it) } })
+                        put("interested", JSONArray().apply { profile.interestedVideoIds.forEach { put(it) } })
+                        put("mutedChannels", JSONArray().apply { profile.mutedChannelKeys.forEach { put(it) } })
+                        put("prefDur", profile.preferredDurationSec)
+                        put("durSamples", profile.durationSamples)
+                        put("totalSignals", profile.totalSignalsCount)
+                        put("lastDecayMs", profile.lastDecayTimestampMs)
+                        put("bootstrapSig", lastBootstrapSignature)
+                    }.toString()
+                }
+                prefs.edit().putString(KEY_PROFILE_JSON, serialized).apply()
+            }.onFailure {
+                synchronized(lock) { persistScheduled = false }
             }
-            prefs.edit().putString(KEY_PROFILE_JSON, root.toString()).apply()
         }
     }
 
