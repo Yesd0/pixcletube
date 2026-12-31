@@ -1132,7 +1132,7 @@ private fun MonochromeBottomDock(
             }
 
             // Optional compact monochrome background-video mini-tab perched cleanly on center
-            AnimatedVisibility(
+            androidx.compose.animation.AnimatedVisibility(
                 visible = hasMiniPlayer,
                 enter = if (reduceMotion) fadeIn(snap()) else slideInVertically { it / 2 } + fadeIn(tween(200)),
                 exit = if (reduceMotion) fadeOut(snap()) else slideOutVertically { it / 2 } + fadeOut(tween(150))
