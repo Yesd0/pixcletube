@@ -114,6 +114,10 @@ class PlayerManager(
     private var activeIsHls: Boolean = false
     private var justRecoveredMessage: String? = null
     private var lastRecordedSignalKey: String? = null
+    private var startFailureCount: Int = 0
+    @Volatile
+    var lastAttemptedVideoUrl: String? = null
+        private set
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -128,6 +132,7 @@ class PlayerManager(
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             val state = _uiState.value
+            if (state.activeVideo == null && state.offlineDownload == null) return
             val controller = _controllerFlow.value
             val safeDuration = runCatching {
                 controller?.duration?.takeIf { it > 0 }
@@ -553,6 +558,9 @@ class PlayerManager(
             isConnectingController = true
             return
         }
+        if (oldFuture != null && oldFuture.isDone) {
+            controllerFuture = null
+        }
         isConnectingController = true
         val started = runCatching {
             val token = SessionToken(appContext, ComponentName(appContext, PlaybackService::class.java))
@@ -603,6 +611,8 @@ class PlayerManager(
         wasInterruptedByNetwork = false
         justRecoveredMessage = null
         currentPreferredAudioCode = preferredAudioCode
+        lastAttemptedVideoUrl = videoUrl
+        startFailureCount = 0
         bufferStallTimestamps.clear()
         initialLoadCompleted = false
         val useAuto = preferredQualityLabel.equals("Auto", ignoreCase = true)
@@ -624,9 +634,11 @@ class PlayerManager(
                 activeExtractorClient = rawDetails.extractedClient
                 triedClients.add(activeExtractorClient)
                 val details = rawDetails.copy(
-                    relatedVideos = recommendationEngine.rankUpNextVideos(rawDetails, rawDetails.relatedVideos)
+                    relatedVideos = runCatching {
+                        recommendationEngine.rankUpNextVideos(rawDetails, rawDetails.relatedVideos)
+                    }.getOrDefault(rawDetails.relatedVideos)
                 )
-                val history = watchHistoryDao.getByUrl(details.url)
+                val history = runCatching { watchHistoryDao.getByUrl(details.url) }.getOrNull()
                 val resumeMs = history?.positionMs?.takeIf {
                     it > 3_000L && (details.durationSeconds <= 0L || it < details.durationSeconds * 1000L - 8_000L)
                 } ?: 0L
@@ -637,19 +649,21 @@ class PlayerManager(
                     preferredAudioCode
                 )
 
-                watchHistoryDao.upsert(
-                    WatchHistoryEntity(
-                        videoUrl = details.url,
-                        title = details.title,
-                        channelName = details.channelName,
-                        channelUrl = details.channelUrl,
-                        channelAvatarUrl = details.channelAvatarUrl,
-                        thumbnailUrl = details.thumbnailUrl,
-                        durationSeconds = details.durationSeconds,
-                        positionMs = resumeMs,
-                        watchedAt = System.currentTimeMillis()
+                runCatching {
+                    watchHistoryDao.upsert(
+                        WatchHistoryEntity(
+                            videoUrl = details.url,
+                            title = details.title,
+                            channelName = details.channelName,
+                            channelUrl = details.channelUrl,
+                            channelAvatarUrl = details.channelAvatarUrl,
+                            thumbnailUrl = details.thumbnailUrl,
+                            durationSeconds = details.durationSeconds,
+                            positionMs = resumeMs,
+                            watchedAt = System.currentTimeMillis()
+                        )
                     )
-                )
+                }
 
                 val mediaItem = buildRemoteMediaItem(
                     details = details,
@@ -981,7 +995,9 @@ class PlayerManager(
         forceDashOverride: Boolean = false
     ): MediaItem {
         val isDash = forceDashOverride && !details.dashMpdUrl.isNullOrBlank()
-        val isHls = !isDash && (forceHlsOverride ?: (details.isLive && !details.hlsUrl.isNullOrBlank())) && !details.hlsUrl.isNullOrBlank()
+        val isHls = !isDash && !details.hlsUrl.isNullOrBlank() && (
+            forceHlsOverride == true || (forceHlsOverride == null && (details.isLive || quality == null))
+            )
         activeIsHls = isHls
         val videoUrl = when {
             isDash -> details.dashMpdUrl
@@ -1086,6 +1102,7 @@ class PlayerManager(
         val controller = _controllerFlow.value
         if (controller == null || !controller.isConnected) {
             pendingMediaItem = item to startPositionMs
+            _uiState.update { it.copy(isBuffering = true) }
             ensureConnected()
             return
         }
@@ -1098,7 +1115,21 @@ class PlayerManager(
             controller.setPlaybackSpeed(_uiState.value.playbackSpeed)
             controller.prepare()
             controller.play()
-        }.onFailure {
+        }.onSuccess {
+            startFailureCount = 0
+        }.onFailure { err ->
+            startFailureCount++
+            if (startFailureCount >= 2) {
+                pendingMediaItem = null
+                _uiState.update {
+                    it.copy(
+                        isBuffering = false,
+                        isLoadingStream = false,
+                        errorMessage = err.localizedMessage ?: "Unable to connect to media player"
+                    )
+                }
+                return@onFailure
+            }
             pendingMediaItem = item to startPositionMs
             _controllerFlow.value = null
             controllerFuture = null

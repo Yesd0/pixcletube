@@ -53,7 +53,6 @@ import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Tag
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -78,7 +77,6 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.ImeAction
@@ -101,7 +99,6 @@ import com.glasstube.app.ui.theme.AmbientMonochromeBackdrop
 import com.glasstube.app.ui.theme.FrostedGlassCard
 import com.glasstube.app.ui.theme.MonochromeColors
 import com.glasstube.app.ui.theme.MonochromeGlassPill
-import com.glasstube.app.util.VideoCode
 
 @Composable
 fun SearchScreen(
@@ -129,7 +126,6 @@ fun SearchScreen(
     onToast: ((String) -> Unit)? = null,
     onChromeVisibilityChanged: (Boolean) -> Unit = {}
 ) {
-    val context = LocalContext.current
     val focusRequester = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     val density = LocalDensity.current
@@ -197,9 +193,6 @@ fun SearchScreen(
 
     val showSuggestionsMode = state.activeQuery == null ||
         (state.query.trim() != state.activeQuery && !state.isLoading)
-    val isExactCodeResult = remember(state.activeQuery) {
-        state.activeQuery?.let { VideoCode.isValidCode(it) } == true
-    }
     val hasSearched = !state.activeQuery.isNullOrBlank() && !showSuggestionsMode
 
     LaunchedEffect(showSuggestionsMode, state.activeQuery) {
@@ -349,56 +342,6 @@ fun SearchScreen(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(top = measuredHeaderHeight, bottom = 24.dp + extraBottomPadding)
                 ) {
-                    if (isExactCodeResult && !state.activeQuery.isNullOrBlank()) {
-                        val matchedVideo = state.videos.firstOrNull()
-                        item(key = "exact_code_banner") {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 10.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(Color(0xFF141418))
-                                    .border(0.8.dp, Color(0xFF2C2C32), RoundedCornerShape(14.dp))
-                                    .padding(horizontal = 12.dp, vertical = 9.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Tag,
-                                        contentDescription = null,
-                                        tint = Color.White,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Text(
-                                        text = "Exact match: ${state.activeQuery}",
-                                        style = MaterialTheme.typography.labelLarge.copy(color = Color.White),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                if (matchedVideo != null) {
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = "Play",
-                                        style = MaterialTheme.typography.labelMedium.copy(
-                                            color = Color.Black
-                                        ),
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(50))
-                                            .background(Color(0xFFF5F5F7))
-                                            .clickable { onVideoClick(matchedVideo.url) }
-                                            .padding(horizontal = 14.dp, vertical = 6.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-
                     if (state.channels.isNotEmpty()) {
                         items(state.channels, key = { "search_channel_${it.url}" }) { channel ->
                             ChannelResultCard(
@@ -520,7 +463,7 @@ fun SearchScreen(
                         ) {
                             if (state.query.isEmpty()) {
                                 Text(
-                                    text = "Search YouTube or #code",
+                                    text = "Search YouTube",
                                     style = MaterialTheme.typography.bodyLarge.copy(color = MonochromeColors.Silver)
                                 )
                             }
@@ -573,7 +516,7 @@ fun SearchScreen(
                         }
                     }
 
-                    if (hasSearched && !isExactCodeResult) {
+                    if (hasSearched) {
                         Box(
                             modifier = Modifier
                                 .size(40.dp)
@@ -608,8 +551,8 @@ fun SearchScreen(
                     }
                 }
 
-                // Inline filter row appears only after searching (hidden on initial search & exact #code lookups)
-                if (hasSearched && !isExactCodeResult) {
+                // Inline filter row appears only after searching
+                if (hasSearched) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()

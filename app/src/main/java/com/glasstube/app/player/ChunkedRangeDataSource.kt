@@ -11,8 +11,10 @@ import androidx.media3.datasource.TransferListener
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.util.concurrent.Callable
-import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
  * Splits unbounded HTTP reads on YouTube CDN streams into 4 MB HTTP Range chunks with
@@ -174,7 +176,9 @@ class ChunkedRangeDataSource(
         val future = prefetchFuture
         prefetchFuture = null
         if (future != null) {
-            val prefetched = runCatching { future.get() }.getOrNull()
+            val prefetched = runCatching { future.get(PREFETCH_WAIT_TIMEOUT_SEC, TimeUnit.SECONDS) }
+                .onFailure { future.cancel(true) }
+                .getOrNull()
             if (prefetched != null) {
                 if (prefetched.isEmpty()) return false
                 inMemoryChunk = prefetched
@@ -224,24 +228,26 @@ class ChunkedRangeDataSource(
     private fun startPrefetch(spec: DataSpec, startPos: Long, len: Long) {
         if (len <= 0L) return
         val subSpec = spec.buildUpon().setPosition(startPos).setLength(len).build()
-        prefetchFuture = prefetchExecutor.submit(Callable<ByteArray?> {
-            val ds = upstreamFactory.createDataSource()
-            try {
-                ds.open(subSpec)
-                val out = ByteArrayOutputStream(len.toInt().coerceAtLeast(64 * 1024))
-                val buf = ByteArray(64 * 1024)
-                while (!Thread.currentThread().isInterrupted) {
-                    val r = ds.read(buf, 0, buf.size)
-                    if (r == C.RESULT_END_OF_INPUT) break
-                    if (r > 0) out.write(buf, 0, r)
+        prefetchFuture = runCatching {
+            prefetchExecutor.submit(Callable<ByteArray?> {
+                val ds = upstreamFactory.createDataSource()
+                try {
+                    ds.open(subSpec)
+                    val out = ByteArrayOutputStream(len.toInt().coerceAtLeast(64 * 1024))
+                    val buf = ByteArray(64 * 1024)
+                    while (!Thread.currentThread().isInterrupted) {
+                        val r = ds.read(buf, 0, buf.size)
+                        if (r == C.RESULT_END_OF_INPUT) break
+                        if (r > 0) out.write(buf, 0, r)
+                    }
+                    if (Thread.currentThread().isInterrupted) null else out.toByteArray()
+                } catch (_: Exception) {
+                    null
+                } finally {
+                    runCatching { ds.close() }
                 }
-                if (Thread.currentThread().isInterrupted) null else out.toByteArray()
-            } catch (_: Exception) {
-                null
-            } finally {
-                runCatching { ds.close() }
-            }
-        })
+            })
+        }.getOrNull()
     }
 
     private fun cancelPrefetch() {
@@ -281,9 +287,18 @@ class ChunkedRangeDataSource(
     }
 
     companion object {
-        const val CHUNK_SIZE_BYTES = 2L * 1024L * 1024L
-        private val prefetchExecutor = Executors.newFixedThreadPool(2) { runnable ->
-            Thread(runnable, "pixcle-prefetch").apply { isDaemon = true }
-        }
+        const val CHUNK_SIZE_BYTES = 4L * 1024L * 1024L
+        private const val PREFETCH_WAIT_TIMEOUT_SEC = 4L
+        private val prefetchExecutor = ThreadPoolExecutor(
+            0,
+            8,
+            30L,
+            TimeUnit.SECONDS,
+            SynchronousQueue<Runnable>(),
+            { runnable ->
+                Thread(runnable, "pixcle-prefetch").apply { isDaemon = true }
+            },
+            ThreadPoolExecutor.DiscardPolicy()
+        )
     }
 }

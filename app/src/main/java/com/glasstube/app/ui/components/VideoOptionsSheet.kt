@@ -36,7 +36,6 @@ import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.NotInterested
 import androidx.compose.material.icons.rounded.Schedule
-import androidx.compose.material.icons.rounded.Tag
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -58,7 +57,6 @@ import coil3.compose.AsyncImage
 import com.glasstube.app.data.extractor.VideoItem
 import com.glasstube.app.ui.theme.MonochromeColors
 import com.glasstube.app.util.Formatters
-import com.glasstube.app.util.VideoCode
 
 private val SheetGradient = Brush.verticalGradient(
     colors = listOf(Color(0xFF121215), Color(0xFF09090B))
@@ -83,12 +81,10 @@ fun VideoOptionsSheet(
     onToggleWatchLater: () -> Unit,
     onSaveToPlaylist: () -> Unit,
     onDownload: () -> Unit,
-    onCopyCode: ((String) -> Unit)? = null,
     onShare: () -> Unit,
     onOpenChannel: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val videoCode = remember(video.url) { VideoCode.fromVideoUrl(video.url) }
     val dismissInteraction = remember { MutableInteractionSource() }
     val consumeInteraction = remember { MutableInteractionSource() }
 
@@ -271,18 +267,6 @@ fun VideoOptionsSheet(
                         subtitle = "Save offline & boost similar topics",
                         onClick = {
                             onDownload()
-                            onDismiss()
-                        }
-                    )
-                }
-                if (!videoCode.isNullOrBlank() && onCopyCode != null) {
-                    HorizontalDivider(thickness = 0.6.dp, color = SheetBorderColor, modifier = Modifier.padding(horizontal = 14.dp))
-                    VideoOptionRow(
-                        icon = Icons.Rounded.Tag,
-                        title = "Copy video code",
-                        subtitle = videoCode,
-                        onClick = {
-                            onCopyCode(videoCode)
                             onDismiss()
                         }
                     )

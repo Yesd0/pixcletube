@@ -599,11 +599,11 @@ class ShortsRepository(
                     "client",
                     JSONObject()
                         .put("clientName", "IOS")
-                        .put("clientVersion", "19.29.1")
+                        .put("clientVersion", "20.10.4")
                         .put("deviceMake", "Apple")
                         .put("deviceModel", "iPhone16,2")
                         .put("osName", "iPhone")
-                        .put("osVersion", "17.5.1.21F90")
+                        .put("osVersion", "18.3.2.22D82")
                         .put("hl", "en")
                         .put("gl", regionCode)
                 )
@@ -615,7 +615,7 @@ class ShortsRepository(
             .header("User-Agent", IOS_UA)
             .header("Content-Type", "application/json")
             .header("X-YouTube-Client-Name", "5")
-            .header("X-YouTube-Client-Version", "19.29.1")
+            .header("X-YouTube-Client-Version", "20.10.4")
             .build()
     }
 
@@ -630,7 +630,7 @@ class ShortsRepository(
                     "client",
                     JSONObject()
                         .put("clientName", "ANDROID_VR")
-                        .put("clientVersion", "1.60.19")
+                        .put("clientVersion", "1.61.48")
                         .put("androidSdkVersion", 32)
                         .put("hl", "en")
                         .put("gl", regionCode)
@@ -643,7 +643,7 @@ class ShortsRepository(
             .header("User-Agent", VR_UA)
             .header("Content-Type", "application/json")
             .header("X-YouTube-Client-Name", "28")
-            .header("X-YouTube-Client-Version", "1.60.19")
+            .header("X-YouTube-Client-Version", "1.61.48")
             .build()
     }
 
@@ -875,9 +875,9 @@ class ShortsRepository(
         private const val MAX_PERSISTED_SEEN = 350
 
         private const val IOS_UA =
-            "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)"
+            "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
         private const val VR_UA =
-            "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+            "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
 
         private val SHORTS_SEED_CHANNELS = listOf(
             "https://www.youtube.com/@YouTube",

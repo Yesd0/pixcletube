@@ -1,12 +1,12 @@
 package com.glasstube.app.data.extractor
 
+import android.net.Uri
 import com.glasstube.app.data.local.SearchHistoryEntity
 import com.glasstube.app.data.local.SubscriptionEntity
 import com.glasstube.app.data.local.WatchHistoryEntity
 import com.glasstube.app.shorts.ShortItem
 import com.glasstube.app.shorts.ShortsRepository
 import com.glasstube.app.util.TextCleaner
-import com.glasstube.app.util.VideoCode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -334,11 +334,13 @@ class YoutubeRepository(
     ): VideoDetails = withContext(Dispatchers.IO) {
         ensureInitialized()
         val normalizedUrl = normalizePlayableVideoUrl(videoUrl)
-        val videoId = VideoCode.extractAnyVideoId(normalizedUrl)
-            ?: VideoCode.extractAnyVideoId(videoUrl)
+        val videoId = extractAnyVideoId(normalizedUrl)
+            ?: extractAnyVideoId(videoUrl)
 
         if (forceBackupClient != null && !videoId.isNullOrBlank()) {
-            val backup = fetchVideoDetailsViaInnertube(videoId, normalizedUrl, forceBackupClient)
+            val backup = runCatching {
+                fetchVideoDetailsViaInnertube(videoId, normalizedUrl, forceBackupClient)
+            }.getOrNull()
             if (backup != null) return@withContext backup
         }
 
@@ -398,8 +400,8 @@ class YoutubeRepository(
         }.getOrNull()
 
         val hasPlayable = newPipeDetails != null && (
-            newPipeDetails.videoStreams.isNotEmpty() ||
-                newPipeDetails.audioStreams.isNotEmpty() ||
+            newPipeDetails.videoStreams.any { it.url.isNotBlank() } ||
+                newPipeDetails.audioStreams.any { it.url.isNotBlank() } ||
                 !newPipeDetails.hlsUrl.isNullOrBlank() ||
                 !newPipeDetails.dashMpdUrl.isNullOrBlank()
             )
@@ -453,20 +455,20 @@ class YoutubeRepository(
     ): VideoDetails? {
         val isIos = clientName.equals("IOS", ignoreCase = true)
         val ua = if (isIos) {
-            "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)"
+            "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
         } else {
-            "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+            "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
         }
         val clientObj = JSONObject()
             .put("clientName", if (isIos) "IOS" else "ANDROID_VR")
-            .put("clientVersion", if (isIos) "19.29.1" else "1.60.19")
+            .put("clientVersion", if (isIos) "20.10.4" else "1.61.48")
             .put("hl", "en")
             .put("gl", currentRegionCode)
         if (isIos) {
             clientObj.put("deviceMake", "Apple")
                 .put("deviceModel", "iPhone16,2")
                 .put("osName", "iPhone")
-                .put("osVersion", "17.5.1.21F90")
+                .put("osVersion", "18.3.2.22D82")
         } else {
             clientObj.put("androidSdkVersion", 32)
         }
@@ -482,7 +484,7 @@ class YoutubeRepository(
             .header("User-Agent", ua)
             .header("Content-Type", "application/json")
             .header("X-YouTube-Client-Name", if (isIos) "5" else "28")
-            .header("X-YouTube-Client-Version", if (isIos) "19.29.1" else "1.60.19")
+            .header("X-YouTube-Client-Version", if (isIos) "20.10.4" else "1.61.48")
             .build()
 
         val json = HttpClientProvider.sharedClient.newCall(req).execute().use { resp ->
@@ -1088,5 +1090,26 @@ class YoutubeRepository(
         if ("/shorts/" !in trimmed) return trimmed
         val id = trimmed.substringAfter("/shorts/").substringBefore("?").substringBefore("/")
         return if (id.isNotBlank()) "https://www.youtube.com/watch?v=$id" else trimmed
+    }
+
+    private fun extractAnyVideoId(url: String): String? {
+        val trimmed = url.trim()
+        if (trimmed.isBlank()) return null
+        val idRegex = Regex("""^[A-Za-z0-9_-]{11}$""")
+        if (idRegex.matches(trimmed)) return trimmed
+        val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return null
+        uri.getQueryParameter("v")?.takeIf { idRegex.matches(it) }?.let { return it }
+        val host = uri.host.orEmpty().lowercase()
+        val segments = uri.pathSegments
+        if (host.contains("youtu.be") && segments.isNotEmpty()) {
+            val id = segments.firstOrNull().orEmpty()
+            if (idRegex.matches(id)) return id
+        }
+        val markerIdx = segments.indexOfFirst { it == "shorts" || it == "live" || it == "embed" || it == "v" }
+        if (markerIdx >= 0 && markerIdx + 1 < segments.size) {
+            val id = segments[markerIdx + 1]
+            if (idRegex.matches(id)) return id
+        }
+        return null
     }
 }
