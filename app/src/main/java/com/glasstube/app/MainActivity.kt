@@ -2,6 +2,9 @@ package com.glasstube.app
 
 import android.Manifest
 import android.app.PictureInPictureParams
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
@@ -82,7 +85,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
@@ -138,7 +140,6 @@ import coil3.compose.AsyncImage
 import com.glasstube.app.GlassTubeApplication
 import com.glasstube.app.data.account.AccountSession
 import com.glasstube.app.data.extractor.VideoItem
-import com.glasstube.app.data.local.GlassPreset
 import com.glasstube.app.shorts.ShortsScreen
 import com.glasstube.app.player.PlaybackService
 import com.glasstube.app.tv.PixcleTubeTvRoot
@@ -160,15 +161,9 @@ import com.glasstube.app.ui.screens.SubscriptionsScreen
 import com.glasstube.app.ui.screens.VideoCommentsPanel
 import com.glasstube.app.ui.screens.YouTubeSignInSheet
 import com.glasstube.app.ui.theme.AmbientMonochromeBackdrop
-import com.glasstube.app.ui.theme.ClearGlassCircleButton
-import com.glasstube.app.ui.theme.GlassConfig
 import com.glasstube.app.ui.theme.GlassTubeTheme
-import com.glasstube.app.ui.theme.LocalGlassConfig
 import com.glasstube.app.ui.theme.MonochromeColors
-import com.glasstube.app.ui.theme.liquidGlassOverlay
-import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.hazeSource
-import dev.chrisbanes.haze.rememberHazeState
+import com.glasstube.app.util.VideoCode
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -256,10 +251,12 @@ class MainActivity : ComponentActivity() {
     private fun triggerPipMode() {
         if (BuildConfig.IS_TV) return
         if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
-        val params = PictureInPictureParams.Builder()
-            .setAspectRatio(Rational(16, 9))
-            .build()
-        enterPictureInPictureMode(params)
+        runCatching {
+            val params = PictureInPictureParams.Builder()
+                .setAspectRatio(Rational(16, 9))
+                .build()
+            enterPictureInPictureMode(params)
+        }
     }
 
     override fun onDestroy() {
@@ -325,8 +322,6 @@ private fun GlassTubeRoot(
     val playerState by viewModel.playerManager.uiState.collectAsState()
     val mediaController by viewModel.playerManager.controllerFlow.collectAsState()
 
-    val hazeState = rememberHazeState()
-    val searchHazeState = rememberHazeState()
     val homeListState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
     val view = LocalView.current
@@ -387,30 +382,22 @@ private fun GlassTubeRoot(
     }
 
     val launchShareIntent: (String, String) -> Unit = { title, url ->
+        val codeLine = VideoCode.fromVideoUrl(url)?.let { "\nCode: $it" }.orEmpty()
         val shareIntent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_SUBJECT, title)
-            putExtra(Intent.EXTRA_TEXT, "$title\n$url")
+            putExtra(Intent.EXTRA_TEXT, "$title$codeLine\n$url")
         }
         runCatching {
             context.startActivity(Intent.createChooser(shareIntent, "Share video"))
         }
     }
-    var showStartupSplash by rememberSaveable { mutableStateOf(true) }
-
-    val glassConfig = remember(
-        appSettings.glassPresetId,
-        appSettings.frostedBlurDp,
-        appSettings.glassOpacity,
-        appSettings.edgeRefractionLevel
-    ) {
-        GlassConfig(
-            frostedBlurDp = appSettings.frostedBlurDp,
-            opacity = appSettings.glassOpacity,
-            refractionLevel = appSettings.edgeRefractionLevel,
-            isMinimal = appSettings.glassPresetId == GlassPreset.MINIMAL.id
-        )
+    val copyVideoCodeToClipboard: (String) -> Unit = { code ->
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("PixcleTube Video Code", code))
+        viewModel.showToast("Copied $code")
     }
+    var showStartupSplash by rememberSaveable { mutableStateOf(true) }
 
     LaunchedEffect(Unit) {
         if (showStartupSplash) {
@@ -467,14 +454,9 @@ private fun GlassTubeRoot(
         }
     }
 
-    CompositionLocalProvider(LocalGlassConfig provides glassConfig) {
     Box(modifier = Modifier.fillMaxSize()) {
-        // Backdrop + active tab content captured cleanly by Haze for clear refractive overlays
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .hazeSource(hazeState)
-        ) {
+        // Active tab content (no unused full-screen Haze capture overhead)
+        Box(modifier = Modifier.fillMaxSize()) {
             AmbientMonochromeBackdrop()
 
             val statusTopPad = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
@@ -636,9 +618,9 @@ private fun GlassTubeRoot(
                 onLoadMore = viewModel::loadMoreSearch,
                 onClose = viewModel::closeSearch,
                 extraBottomPadding = searchBottomPadding,
-                hazeSourceState = searchHazeState,
                 onSaveToPlaylist = viewModel::openSaveToPlaylist,
                 onMoreVideoClick = viewModel::openVideoOptions,
+                onToast = viewModel::showToast,
                 onChromeVisibilityChanged = { visible -> isSearchChromeVisible = visible }
             )
         }
@@ -758,10 +740,6 @@ private fun GlassTubeRoot(
                 onToggleAutoPip = viewModel::setAutoPip,
                 onToggleStartAudioOnly = viewModel::setStartAudioOnly,
                 onToggleAmbientMode = viewModel::setAmbientModeEnabled,
-                onApplyGlassPreset = viewModel::applyGlassPreset,
-                onSetFrostedBlurDp = viewModel::setFrostedBlurDp,
-                onSetGlassOpacity = viewModel::setGlassOpacity,
-                onSetRefractionLevel = viewModel::setEdgeRefractionLevel,
                 onClearHistory = viewModel::clearHistory,
                 onClearSearchHistory = viewModel::clearSearchHistory,
                 onClose = viewModel::closeSettings,
@@ -807,7 +785,7 @@ private fun GlassTubeRoot(
         ) {
             MiniPlayerCapsule(
                 state = playerState,
-                hazeState = hazeState,
+                hazeState = null,
                 onExpand = { viewModel.playerManager.setExpanded(true) },
                 onTogglePlayPause = viewModel.playerManager::togglePlayPause,
                 onClose = viewModel.playerManager::stopAndClose
@@ -881,7 +859,8 @@ private fun GlassTubeRoot(
                             isLive = details.isLive
                         )
                     )
-                }
+                },
+                onToast = viewModel::showToast
             )
         }
 
@@ -951,6 +930,7 @@ private fun GlassTubeRoot(
                     onToggleWatchLater = { viewModel.quickToggleWatchLater(targetVideo) },
                     onSaveToPlaylist = { viewModel.openSaveToPlaylist(targetVideo) },
                     onDownload = { viewModel.quickDownloadVideo(targetVideo) },
+                    onCopyCode = copyVideoCodeToClipboard,
                     onShare = {
                         launchShareIntent(targetVideo.title, targetVideo.url)
                         viewModel.recordVideoShared(targetVideo)
@@ -1036,7 +1016,6 @@ private fun GlassTubeRoot(
                 onDismiss = { showStartupSplash = false }
             )
         }
-    }
     }
 }
 
@@ -1148,16 +1127,17 @@ private fun PixcleTubeStartupSplash(
 @Composable
 private fun AccountCircleButton(
     session: AccountSession,
-    hazeState: HazeState,
-    refractionMultiplier: Float,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    ClearGlassCircleButton(
-        hazeState = hazeState,
-        refractionMultiplier = refractionMultiplier,
-        onClick = onClick,
+    Box(
         modifier = modifier
+            .size(44.dp)
+            .clip(CircleShape)
+            .background(MonochromeColors.Graphite)
+            .border(0.8.dp, MonochromeColors.BorderHairline, CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
     ) {
         when {
             session.isSignedIn && session.avatarUrl.isNotBlank() -> {

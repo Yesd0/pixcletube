@@ -1,5 +1,10 @@
 package com.glasstube.app.ui.screens
 
+import android.app.Activity
+import android.content.Intent
+import android.speech.RecognizerIntent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.tween
@@ -42,16 +47,13 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.LocalFireDepartment
-import androidx.compose.material.icons.rounded.MoreVert
-import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NorthWest
 import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.School
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.SportsEsports
+import androidx.compose.material.icons.rounded.Tag
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -76,6 +78,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.ImeAction
@@ -91,17 +94,14 @@ import com.glasstube.app.data.local.SearchHistoryEntity
 import com.glasstube.app.shorts.ShortItem
 import com.glasstube.app.ui.SearchUiState
 import com.glasstube.app.ui.components.ChannelResultCard
-import com.glasstube.app.ui.components.CompactVideoRow
 import com.glasstube.app.ui.components.LoadingGlassSkeleton
 import com.glasstube.app.ui.components.ShortThumbnailCard
-import com.glasstube.app.ui.components.SlidingUnderlineTabItem
 import com.glasstube.app.ui.components.VideoFeedCard
 import com.glasstube.app.ui.theme.AmbientMonochromeBackdrop
 import com.glasstube.app.ui.theme.FrostedGlassCard
 import com.glasstube.app.ui.theme.MonochromeColors
 import com.glasstube.app.ui.theme.MonochromeGlassPill
-import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.hazeSource
+import com.glasstube.app.util.VideoCode
 
 @Composable
 fun SearchScreen(
@@ -124,11 +124,12 @@ fun SearchScreen(
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
     extraBottomPadding: Dp = 0.dp,
-    hazeSourceState: HazeState? = null,
     onSaveToPlaylist: ((com.glasstube.app.data.extractor.VideoItem) -> Unit)? = null,
     onMoreVideoClick: ((com.glasstube.app.data.extractor.VideoItem) -> Unit)? = null,
+    onToast: ((String) -> Unit)? = null,
     onChromeVisibilityChanged: (Boolean) -> Unit = {}
 ) {
+    val context = LocalContext.current
     val focusRequester = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     val density = LocalDensity.current
@@ -139,12 +140,40 @@ fun SearchScreen(
     val measuredHeaderHeight = if (headerHeightPx > 0) {
         with(density) { headerHeightPx.toDp() }
     } else {
-        136.dp
+        86.dp
     }
     val chromeGlideEasing = remember { CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f) }
     val hasActiveFilter = state.typeFilter != SearchTypeFilter.ALL ||
         state.durationFilter != SearchDurationFilter.ANY ||
         state.sortFilter != SearchSortFilter.RELEVANCE
+
+    val voiceLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val spoken = result.data
+                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()
+                ?.trim()
+                .orEmpty()
+            if (spoken.isNotBlank()) {
+                focusManager.clearFocus()
+                onQueryChange(spoken)
+                onSubmit(spoken)
+            }
+        }
+    }
+
+    val startVoiceSearch: () -> Unit = {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to search PixcleTube")
+        }
+        val launched = runCatching { voiceLauncher.launch(intent) }.isSuccess
+        if (!launched) {
+            onToast?.invoke("Voice search is unavailable on this device")
+        }
+    }
 
     val shouldLoadMore by remember {
         derivedStateOf {
@@ -168,6 +197,10 @@ fun SearchScreen(
 
     val showSuggestionsMode = state.activeQuery == null ||
         (state.query.trim() != state.activeQuery && !state.isLoading)
+    val isExactCodeResult = remember(state.activeQuery) {
+        state.activeQuery?.let { VideoCode.isValidCode(it) } == true
+    }
+    val hasSearched = !state.activeQuery.isNullOrBlank() && !showSuggestionsMode
 
     LaunchedEffect(showSuggestionsMode, state.activeQuery) {
         isHeaderVisible = true
@@ -217,11 +250,7 @@ fun SearchScreen(
         }
     }
 
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .then(if (hazeSourceState != null) Modifier.hazeSource(hazeSourceState) else Modifier)
-    ) {
+    Box(modifier = modifier.fillMaxSize()) {
         AmbientMonochromeBackdrop()
 
         // Content fills screen behind the smoothly auto-hiding Search header
@@ -320,6 +349,35 @@ fun SearchScreen(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(top = measuredHeaderHeight, bottom = 24.dp + extraBottomPadding)
                 ) {
+                    if (isExactCodeResult && !state.activeQuery.isNullOrBlank()) {
+                        item(key = "exact_code_banner") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(Color(0xFF141418))
+                                    .border(0.8.dp, Color(0xFF2C2C32), RoundedCornerShape(14.dp))
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Tag,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "Exact video match for ${state.activeQuery}",
+                                    style = MaterialTheme.typography.labelLarge.copy(color = Color.White),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+
                     if (state.channels.isNotEmpty()) {
                         items(state.channels, key = { "search_channel_${it.url}" }) { channel ->
                             ChannelResultCard(
@@ -441,7 +499,7 @@ fun SearchScreen(
                         ) {
                             if (state.query.isEmpty()) {
                                 Text(
-                                    text = "Search YouTube",
+                                    text = "Search YouTube or #code",
                                     style = MaterialTheme.typography.bodyLarge.copy(color = MonochromeColors.Silver)
                                 )
                             }
@@ -479,81 +537,114 @@ fun SearchScreen(
                                 )
                             }
                         }
+                        if (hasSearched) {
+                            IconButton(
+                                onClick = startVoiceSearch,
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Mic,
+                                    contentDescription = "Voice search",
+                                    tint = MonochromeColors.Silver,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
                     }
 
-                    Box(
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(CircleShape)
-                            .background(if (hasActiveFilter) Color(0xFFF5F5F7) else MonochromeColors.Smoke)
-                            .clickable { showFilterDialog = true },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Tune,
-                            contentDescription = "Filters & Region",
-                            tint = if (hasActiveFilter) Color.Black else MonochromeColors.PureLight,
-                            modifier = Modifier.size(20.dp)
-                        )
+                    if (hasSearched && !isExactCodeResult) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(if (hasActiveFilter) Color(0xFFF5F5F7) else MonochromeColors.Smoke)
+                                .clickable { showFilterDialog = true },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Tune,
+                                contentDescription = "Filters & Region",
+                                tint = if (hasActiveFilter) Color.Black else MonochromeColors.PureLight,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(MonochromeColors.Smoke)
+                                .clickable(onClick = startVoiceSearch),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Mic,
+                                contentDescription = "Voice search",
+                                tint = MonochromeColors.PureLight,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
                 }
 
-                // Inline filter trigger row: Type, Sort by, Region
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 16.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(18.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+                // Inline filter row appears only after searching (hidden on initial search & exact #code lookups)
+                if (hasSearched && !isExactCodeResult) {
                     Row(
-                        modifier = Modifier.clickable { showFilterDialog = true },
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(18.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "Type : ${state.typeFilter.label}",
-                            style = MaterialTheme.typography.labelLarge.copy(color = MonochromeColors.PureLight)
-                        )
-                        Icon(
-                            imageVector = Icons.Rounded.KeyboardArrowDown,
-                            contentDescription = null,
-                            tint = MonochromeColors.Silver,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.clickable { showFilterDialog = true },
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp)
-                    ) {
-                        Text(
-                            text = "Sort by : ${state.sortFilter.label}",
-                            style = MaterialTheme.typography.labelLarge.copy(color = MonochromeColors.PureLight)
-                        )
-                        Icon(
-                            imageVector = Icons.Rounded.KeyboardArrowDown,
-                            contentDescription = null,
-                            tint = MonochromeColors.Silver,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.clickable { showFilterDialog = true },
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Public,
-                            contentDescription = null,
-                            tint = MonochromeColors.Silver,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Text(
-                            text = currentRegionCode,
-                            style = MaterialTheme.typography.labelLarge.copy(color = MonochromeColors.Silver)
-                        )
+                        Row(
+                            modifier = Modifier.clickable { showFilterDialog = true },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Text(
+                                text = "Type : ${state.typeFilter.label}",
+                                style = MaterialTheme.typography.labelLarge.copy(color = MonochromeColors.PureLight)
+                            )
+                            Icon(
+                                imageVector = Icons.Rounded.KeyboardArrowDown,
+                                contentDescription = null,
+                                tint = MonochromeColors.Silver,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.clickable { showFilterDialog = true },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Text(
+                                text = "Sort by : ${state.sortFilter.label}",
+                                style = MaterialTheme.typography.labelLarge.copy(color = MonochromeColors.PureLight)
+                            )
+                            Icon(
+                                imageVector = Icons.Rounded.KeyboardArrowDown,
+                                contentDescription = null,
+                                tint = MonochromeColors.Silver,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.clickable { showFilterDialog = true },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Public,
+                                contentDescription = null,
+                                tint = MonochromeColors.Silver,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = currentRegionCode,
+                                style = MaterialTheme.typography.labelLarge.copy(color = MonochromeColors.Silver)
+                            )
+                        }
                     }
                 }
 

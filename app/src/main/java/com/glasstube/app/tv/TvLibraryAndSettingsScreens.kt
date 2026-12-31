@@ -363,7 +363,6 @@ fun TvSettingsScreen(
     onSelectSkipSeconds: (Int) -> Unit,
     onToggleStartAudioOnly: (Boolean) -> Unit,
     onToggleAmbientMode: (Boolean) -> Unit,
-    onSetRefractionLevel: (Float) -> Unit,
     onClearHistory: () -> Unit,
     onClearSearchHistory: () -> Unit,
     onClose: () -> Unit,
@@ -543,22 +542,12 @@ fun TvSettingsScreen(
                     ) {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
-                                text = "Glass Refraction: ${(state.edgeRefractionLevel * 100).roundToInt()}%",
+                                text = "Local History & Privacy",
                                 style = MaterialTheme.typography.titleMedium
                             )
                             Text("PixcleTube TV • Crafted by Aditya / Om", style = MaterialTheme.typography.labelSmall)
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            TvCircleButton(
-                                icon = Icons.Rounded.Remove,
-                                contentDescription = "Decrease refraction",
-                                onClick = { onSetRefractionLevel((state.edgeRefractionLevel - 0.1f).coerceIn(0.4f, 1.4f)) }
-                            )
-                            TvCircleButton(
-                                icon = Icons.Rounded.Add,
-                                contentDescription = "Increase refraction",
-                                onClick = { onSetRefractionLevel((state.edgeRefractionLevel + 0.1f).coerceIn(0.4f, 1.4f)) }
-                            )
                             TvPillButton(
                                 label = "Clear Watch History",
                                 icon = Icons.Rounded.DeleteOutline,

@@ -6,6 +6,7 @@ import android.util.Log
 import android.webkit.CookieManager
 import com.glasstube.app.data.extractor.HttpClientProvider
 import com.glasstube.app.data.extractor.OkHttpDownloader
+import com.glasstube.app.util.TextCleaner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -1031,9 +1032,14 @@ class YouTubeWebRepository(context: Context) {
                     else -> continue
                 }
 
+                val cleanedAuthor = TextCleaner.cleanChatText(author)
+                val cleanedMsg = TextCleaner.cleanChatText(messageText)
+                val cleanedAmount = TextCleaner.cleanChatText(amountText)
                 val id = target.optString("id").ifBlank { UUID.randomUUID().toString() }
-                if (author.isBlank() || messageText.isBlank()) continue
-                val tsText = target.optJSONObject("timestampText")?.let { readTextObj(it) }.orEmpty()
+                if (cleanedAuthor.isBlank() || cleanedMsg.isBlank()) continue
+                val tsText = TextCleaner.cleanChatText(
+                    target.optJSONObject("timestampText")?.let { readTextObj(it) }.orEmpty()
+                )
 
                 var isOwner = false
                 var isMod = false
@@ -1062,16 +1068,16 @@ class YouTubeWebRepository(context: Context) {
                 }
                 messages += LiveChatMessage(
                     id = id,
-                    authorName = author,
+                    authorName = cleanedAuthor,
                     authorAvatarUrl = avatar,
-                    messageText = messageText,
+                    messageText = cleanedMsg,
                     timestampText = tsText,
                     isAuthorOwner = isOwner,
                     isAuthorModerator = isMod,
                     isAuthorVerified = isVerified,
                     isAuthorMember = isMember,
                     messageKind = messageKind,
-                    amountText = amountText
+                    amountText = cleanedAmount
                 )
             }
         }
@@ -1223,18 +1229,34 @@ class YouTubeWebRepository(context: Context) {
 
     private fun readTextObj(obj: JSONObject): String {
         val simple = obj.optString("simpleText")
-        if (simple.isNotBlank()) return simple
+        if (simple.isNotBlank()) return TextCleaner.decodeHtmlEntities(simple)
         val runs = obj.optJSONArray("runs") ?: return ""
         return buildString {
             for (i in 0 until runs.length()) {
                 val run = runs.optJSONObject(i) ?: continue
                 val txt = run.optString("text")
                 if (txt.isNotEmpty()) {
-                    append(txt)
+                    append(TextCleaner.decodeHtmlEntities(txt))
                 } else {
-                    val emoji = run.optJSONObject("emoji")
-                    val shortcut = emoji?.optJSONArray("shortcuts")?.optString(0)
-                    if (!shortcut.isNullOrBlank()) append(shortcut)
+                    val emoji = run.optJSONObject("emoji") ?: continue
+                    val isCustom = emoji.optBoolean("isCustomEmoji", false)
+                    val emojiId = emoji.optString("emojiId")
+                    if (!isCustom && emojiId.isNotBlank() && !emojiId.startsWith("UC") && emojiId.length <= 16) {
+                        // Standard Unicode emoji stored directly in emojiId (avoids dumping :fire: / :yt_...:)
+                        append(emojiId)
+                    } else {
+                        val fallbackLabel = emoji.optJSONArray("shortcuts")?.optString(0)
+                            ?.trim()
+                            ?.trim(':')
+                            .orEmpty()
+                        if (fallbackLabel.isNotBlank() &&
+                            !fallbackLabel.startsWith("_") &&
+                            '_' !in fallbackLabel &&
+                            fallbackLabel.length <= 10
+                        ) {
+                            append(fallbackLabel)
+                        }
+                    }
                 }
             }
         }

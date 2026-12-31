@@ -12,14 +12,23 @@ import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.request.crossfade
 import com.glasstube.app.shorts.ShortsRepository
-import java.util.concurrent.ConcurrentHashMap
+import java.util.Collections
+import java.util.LinkedHashMap
 
 /**
- * In-memory winner cache so once a video's highest-resolution YouTube thumbnail
- * (maxresdefault -> hq720 -> sddefault -> original) resolves, scrolling never retries 404s.
+ * Bounded LRU winner cache so once a video's highest-resolution YouTube thumbnail
+ * (maxresdefault -> hq720 -> sddefault -> original) resolves, scrolling never retries 404s
+ * or grows memory unboundedly.
  */
 object ThumbnailResolutionCache {
-    private val resolved = ConcurrentHashMap<String, String>()
+    private const val MAX_ENTRIES = 400
+    private val resolved: MutableMap<String, String> = Collections.synchronizedMap(
+        object : LinkedHashMap<String, String>(128, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
+                return size > MAX_ENTRIES
+            }
+        }
+    )
 
     fun get(videoUrl: String): String? = resolved[videoUrl]
 

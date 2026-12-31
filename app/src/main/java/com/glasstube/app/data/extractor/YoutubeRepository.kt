@@ -5,6 +5,7 @@ import com.glasstube.app.data.local.SubscriptionEntity
 import com.glasstube.app.data.local.WatchHistoryEntity
 import com.glasstube.app.shorts.ShortItem
 import com.glasstube.app.shorts.ShortsRepository
+import com.glasstube.app.util.TextCleaner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -360,7 +361,7 @@ class YoutubeRepository(
 
             val resolvedChannelAvatar = bestImageUrl(info.uploaderAvatars)
             ChannelAvatarCache.put(info.uploaderUrl.orEmpty(), resolvedChannelAvatar)
-            val descriptionText = info.description?.content.orEmpty()
+            val descriptionText = TextCleaner.cleanDescription(info.description?.content.orEmpty())
             val chapters = extractChapters(
                 rawSegments = info.streamSegments.orEmpty().mapNotNull { seg ->
                     val startMs = seg.startTimeSeconds.toLong().coerceAtLeast(0L) * 1000L
@@ -596,6 +597,7 @@ class YoutubeRepository(
             ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
         val avatar = if (channelUrl.isNotBlank()) ChannelAvatarCache.get(channelUrl) else ""
 
+        val cleanShortDesc = TextCleaner.cleanDescription(details?.optString("shortDescription").orEmpty())
         return VideoDetails(
             url = watchUrl,
             title = details?.optString("title").orEmpty(),
@@ -606,7 +608,7 @@ class YoutubeRepository(
             viewCount = details?.optString("viewCount")?.toLongOrNull() ?: -1L,
             likeCount = -1L,
             uploadDate = "",
-            description = details?.optString("shortDescription").orEmpty(),
+            description = cleanShortDesc,
             thumbnailUrl = thumb,
             durationSeconds = details?.optString("lengthSeconds")?.toLongOrNull() ?: 0L,
             isLive = details?.optBoolean("isLiveContent") == true &&
@@ -618,8 +620,8 @@ class YoutubeRepository(
             relatedVideos = emptyList(),
             chapters = extractChapters(
                 rawSegments = emptyList(),
-                description = details.optString("shortDescription"),
-                durationSeconds = details.optString("lengthSeconds").toLongOrNull() ?: 0L
+                description = cleanShortDesc,
+                durationSeconds = details?.optString("lengthSeconds")?.toLongOrNull() ?: 0L
             ),
             extractedClient = if (isIos) "IOS" else "ANDROID_VR"
         )
@@ -844,7 +846,7 @@ class YoutubeRepository(
             avatarUrl = channelAvatar,
             bannerUrl = bestImageUrl(channelInfo.banners),
             subscriberCount = channelInfo.subscriberCount,
-            description = channelInfo.description.orEmpty(),
+            description = TextCleaner.cleanDescription(channelInfo.description.orEmpty()),
             videos = videos,
             shorts = channelShorts,
             liveStreams = liveNow,
@@ -880,9 +882,9 @@ class YoutubeRepository(
                     .map { item ->
                         VideoCommentItem(
                             id = item.commentId.orEmpty().ifBlank { "${item.uploaderName}_${item.commentText?.content.hashCode()}" },
-                            authorName = item.uploaderName.orEmpty().ifBlank { "User" },
+                            authorName = TextCleaner.cleanChatText(item.uploaderName.orEmpty()).ifBlank { "User" },
                             authorAvatarUrl = bestImageUrl(item.uploaderAvatars),
-                            text = item.commentText?.content.orEmpty(),
+                            text = TextCleaner.cleanDescription(item.commentText?.content.orEmpty()),
                             publishedText = item.textualUploadDate.orEmpty(),
                             likeCount = item.likeCount
                         )
@@ -1039,7 +1041,7 @@ class YoutubeRepository(
                         url = cUrl,
                         avatarUrl = cAvatar,
                         subscriberCount = item.subscriberCount,
-                        description = item.description.orEmpty()
+                        description = TextCleaner.cleanDescription(item.description.orEmpty())
                     )
                 }
             }

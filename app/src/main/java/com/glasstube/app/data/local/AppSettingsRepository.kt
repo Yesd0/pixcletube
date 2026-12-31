@@ -56,53 +56,6 @@ enum class AppIconOption(
     )
 }
 
-enum class GlassPreset(
-    val id: String,
-    val label: String,
-    val description: String,
-    val blurDp: Float,
-    val opacity: Float,
-    val refraction: Float
-) {
-    BALANCED(
-        id = "balanced",
-        label = "Apple Liquid",
-        description = "Curved liquid glass light bending on the dock",
-        blurDp = 18f,
-        opacity = 0.34f,
-        refraction = 0.78f
-    ),
-    FROSTED(
-        id = "frosted",
-        label = "Soft Frosted",
-        description = "Deep smooth frosted blur with subtle lens curve",
-        blurDp = 26f,
-        opacity = 0.56f,
-        refraction = 0.30f
-    ),
-    CLEAR(
-        id = "clear",
-        label = "Clear Liquid",
-        description = "Crystal-clear lens bending with brighter rim",
-        blurDp = 8f,
-        opacity = 0.16f,
-        refraction = 1.10f
-    ),
-    MINIMAL(
-        id = "minimal",
-        label = "Pure OLED",
-        description = "Zero blur shader • Maximum speed & battery",
-        blurDp = 0f,
-        opacity = 0.90f,
-        refraction = 0.0f
-    );
-
-    companion object {
-        fun fromId(id: String?): GlassPreset =
-            entries.firstOrNull { it.id == id } ?: BALANCED
-    }
-}
-
 data class AppSettingsState(
     val selectedIconId: String = AppIconOption.PIXEL_MONO.id,
     val customIconPath: String = "",
@@ -113,11 +66,7 @@ data class AppSettingsState(
     val skipSeconds: Int = 10,
     val autoPip: Boolean = true,
     val startAudioOnly: Boolean = false,
-    val ambientModeEnabled: Boolean = true,
-    val glassPresetId: String = GlassPreset.BALANCED.id,
-    val frostedBlurDp: Float = GlassPreset.BALANCED.blurDp,
-    val glassOpacity: Float = GlassPreset.BALANCED.opacity,
-    val edgeRefractionLevel: Float = GlassPreset.BALANCED.refraction
+    val ambientModeEnabled: Boolean = true
 )
 
 /**
@@ -144,12 +93,7 @@ class AppSettingsRepository(context: Context) {
         skipSeconds = prefs.getInt(KEY_SKIP_SECONDS, 10),
         autoPip = prefs.getBoolean(KEY_AUTO_PIP, true),
         startAudioOnly = prefs.getBoolean(KEY_AUDIO_ONLY, false),
-        ambientModeEnabled = prefs.getBoolean(KEY_AMBIENT_MODE, true),
-        glassPresetId = prefs.getString(KEY_GLASS_PRESET, GlassPreset.BALANCED.id)
-            ?: GlassPreset.BALANCED.id,
-        frostedBlurDp = prefs.getFloat(KEY_FROSTED_BLUR, GlassPreset.BALANCED.blurDp).coerceIn(0f, 28f),
-        glassOpacity = prefs.getFloat(KEY_GLASS_OPACITY, GlassPreset.BALANCED.opacity).coerceIn(0.05f, 0.92f),
-        edgeRefractionLevel = prefs.getFloat(KEY_REFRACTION, GlassPreset.BALANCED.refraction).coerceIn(0f, 1.4f)
+        ambientModeEnabled = prefs.getBoolean(KEY_AMBIENT_MODE, true)
     )
 
     fun selectAppIcon(option: AppIconOption) {
@@ -213,39 +157,6 @@ class AppSettingsRepository(context: Context) {
     fun setAmbientModeEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_AMBIENT_MODE, enabled).apply()
         _state.value = _state.value.copy(ambientModeEnabled = enabled)
-    }
-
-    fun applyGlassPreset(preset: GlassPreset) {
-        prefs.edit()
-            .putString(KEY_GLASS_PRESET, preset.id)
-            .putFloat(KEY_FROSTED_BLUR, preset.blurDp)
-            .putFloat(KEY_GLASS_OPACITY, preset.opacity)
-            .putFloat(KEY_REFRACTION, preset.refraction)
-            .apply()
-        _state.value = _state.value.copy(
-            glassPresetId = preset.id,
-            frostedBlurDp = preset.blurDp,
-            glassOpacity = preset.opacity,
-            edgeRefractionLevel = preset.refraction
-        )
-    }
-
-    fun setFrostedBlurDp(blurDp: Float) {
-        val clamped = blurDp.coerceIn(0f, 28f)
-        prefs.edit().putFloat(KEY_FROSTED_BLUR, clamped).apply()
-        _state.value = _state.value.copy(frostedBlurDp = clamped)
-    }
-
-    fun setGlassOpacity(opacity: Float) {
-        val clamped = opacity.coerceIn(0.05f, 0.92f)
-        prefs.edit().putFloat(KEY_GLASS_OPACITY, clamped).apply()
-        _state.value = _state.value.copy(glassOpacity = clamped)
-    }
-
-    fun setEdgeRefractionLevel(level: Float) {
-        val clamped = level.coerceIn(0f, 1.4f)
-        prefs.edit().putFloat(KEY_REFRACTION, clamped).apply()
-        _state.value = _state.value.copy(edgeRefractionLevel = clamped)
     }
 
     suspend fun saveCustomIconFromUri(uri: Uri): Result<String> = withContext(Dispatchers.IO) {
@@ -320,9 +231,5 @@ class AppSettingsRepository(context: Context) {
         private const val KEY_AUTO_PIP = "auto_pip"
         private const val KEY_AUDIO_ONLY = "start_audio_only"
         private const val KEY_AMBIENT_MODE = "ambient_mode_enabled"
-        private const val KEY_GLASS_PRESET = "glass_preset_id"
-        private const val KEY_FROSTED_BLUR = "frosted_blur_dp"
-        private const val KEY_GLASS_OPACITY = "glass_opacity"
-        private const val KEY_REFRACTION = "edge_refraction_level"
     }
 }

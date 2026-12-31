@@ -1,5 +1,8 @@
 package com.glasstube.app.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
@@ -73,6 +76,7 @@ import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FastRewind
@@ -91,10 +95,12 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Remove
+import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Tag
 import androidx.compose.material.icons.rounded.ThumbUp
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Verified
@@ -180,8 +186,9 @@ import com.glasstube.app.ui.theme.AmbientMonochromeBackdrop
 import com.glasstube.app.ui.theme.FrostedGlassCard
 import com.glasstube.app.ui.theme.MonochromeColors
 import com.glasstube.app.ui.theme.MonochromeGlassPill
-import com.glasstube.app.ui.theme.liquidGlassOverlay
 import com.glasstube.app.util.Formatters
+import com.glasstube.app.util.TextCleaner
+import com.glasstube.app.util.VideoCode
 import dev.chrisbanes.haze.HazeState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -199,7 +206,7 @@ private enum class PlayerMenuCategory(val label: String) {
 @Composable
 fun MiniPlayerCapsule(
     state: PlayerUiState,
-    hazeState: HazeState,
+    hazeState: HazeState? = null,
     onExpand: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onClose: () -> Unit,
@@ -320,8 +327,16 @@ fun MiniPlayerCapsule(
             } else {
                 IconButton(onClick = onTogglePlayPause, modifier = Modifier.size(38.dp)) {
                     Icon(
-                        imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                        contentDescription = if (state.isPlaying) "Pause" else "Play",
+                        imageVector = when {
+                            state.isEnded -> Icons.Rounded.Replay
+                            state.isPlaying -> Icons.Rounded.Pause
+                            else -> Icons.Rounded.PlayArrow
+                        },
+                        contentDescription = when {
+                            state.isEnded -> "Replay"
+                            state.isPlaying -> "Pause"
+                            else -> "Play"
+                        },
                         tint = MonochromeColors.PureLight,
                         modifier = Modifier.size(24.dp)
                     )
@@ -395,7 +410,8 @@ fun ExpandedPlayerScreen(
     onRetry: () -> Unit = {},
     onSaveRelatedToPlaylist: ((VideoItem) -> Unit)? = null,
     onMoreRelatedClick: ((VideoItem) -> Unit)? = null,
-    onShareVideo: ((VideoDetails) -> Unit)? = null
+    onShareVideo: ((VideoDetails) -> Unit)? = null,
+    onToast: ((String) -> Unit)? = null
 ) {
     var showControls by remember { mutableStateOf(true) }
     var showUnifiedMenu by remember { mutableStateOf(false) }
@@ -469,6 +485,12 @@ fun ExpandedPlayerScreen(
         zoomOffset = Offset.Zero
         zoomHudLabel = null
         showLandscapeUpNext = false
+    }
+
+    LaunchedEffect(state.isEnded) {
+        if (state.isEnded) {
+            showControls = true
+        }
     }
 
     LaunchedEffect(showControls, state.isPlaying, isScrubbing, showUnifiedMenu, showLandscapeUpNext) {
@@ -994,7 +1016,8 @@ fun ExpandedPlayerScreen(
                                 onShareVideo?.let { cb -> { cb(details) } }
                             },
                             onOpenChapters = { showChaptersSheet = true },
-                            onSeekTo = onSeekTo
+                            onSeekTo = onSeekTo,
+                            onToast = onToast
                         )
                     }
                 }
@@ -1269,8 +1292,16 @@ private fun PlayerHudOverlay(
                     .background(Color(0x55000000))
             ) {
                 Icon(
-                    imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                    contentDescription = if (state.isPlaying) "Pause" else "Play",
+                    imageVector = when {
+                        state.isEnded -> Icons.Rounded.Replay
+                        state.isPlaying -> Icons.Rounded.Pause
+                        else -> Icons.Rounded.PlayArrow
+                    },
+                    contentDescription = when {
+                        state.isEnded -> "Replay"
+                        state.isPlaying -> "Play"
+                        else -> "Play"
+                    },
                     tint = MonochromeColors.PureLight,
                     modifier = Modifier.size(38.dp)
                 )
@@ -2109,10 +2140,19 @@ private fun VideoDetailsBody(
     onMoreRelatedClick: ((VideoItem) -> Unit)? = null,
     onShareCurrentVideo: (() -> Unit)? = null,
     onOpenChapters: () -> Unit = {},
-    onSeekTo: (Long) -> Unit = {}
+    onSeekTo: (Long) -> Unit = {},
+    onToast: ((String) -> Unit)? = null
 ) {
+    val context = LocalContext.current
     val activeVideo = state.activeVideo
     val offline = state.offlineDownload
+    val activeVideoCode = remember(activeVideo?.url, offline?.videoUrl) {
+        val url = activeVideo?.url ?: offline?.videoUrl.orEmpty()
+        VideoCode.fromVideoUrl(url)
+    }
+    val cleanedDescription = remember(activeVideo?.description) {
+        TextCleaner.cleanDescription(activeVideo?.description.orEmpty())
+    }
 
     LazyColumn(
         contentPadding = PaddingValues(vertical = 12.dp),
@@ -2172,6 +2212,44 @@ private fun VideoDetailsBody(
 
                 if (meta.isNotBlank()) {
                     Text(text = meta, style = MaterialTheme.typography.bodyMedium)
+                }
+                if (!activeVideoCode.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(Color(0xFF141418))
+                            .border(0.8.dp, Color(0xFF2A2A30), RoundedCornerShape(50))
+                            .clickable {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("PixcleTube Video Code", activeVideoCode))
+                                onToast?.invoke("Copied $activeVideoCode")
+                            }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Tag,
+                            contentDescription = null,
+                            tint = MonochromeColors.Silver,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = activeVideoCode.removePrefix("#"),
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                color = MonochromeColors.PureLight,
+                                fontWeight = FontWeight.SemiBold,
+                                letterSpacing = 0.6.sp
+                            )
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = "Copy video code",
+                            tint = MonochromeColors.Silver,
+                            modifier = Modifier.size(12.dp)
+                        )
+                    }
                 }
             }
         }
@@ -2246,8 +2324,7 @@ private fun VideoDetailsBody(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp)
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(MonochromeColors.Graphite)
+                        .background(MonochromeColors.Graphite, RoundedCornerShape(20.dp))
                         .padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
@@ -2342,7 +2419,7 @@ private fun VideoDetailsBody(
                                     activeVideo.subscriberCount
                                 )
                             },
-                            height = 40.dp,
+                            height = 42.dp,
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -2374,7 +2451,7 @@ private fun VideoDetailsBody(
                 }
             }
 
-            if (activeVideo.description.isNotBlank()) {
+            if (cleanedDescription.isNotBlank()) {
                 item(key = "description") {
                     Box(modifier = Modifier.padding(horizontal = 16.dp)) {
                         FrostedGlassCard(
@@ -2388,7 +2465,7 @@ private fun VideoDetailsBody(
                                 )
                                 Spacer(modifier = Modifier.height(6.dp))
                                 Text(
-                                    text = activeVideo.description,
+                                    text = cleanedDescription,
                                     style = MaterialTheme.typography.bodyMedium,
                                     maxLines = if (expandDescription) Int.MAX_VALUE else 3,
                                     overflow = TextOverflow.Ellipsis

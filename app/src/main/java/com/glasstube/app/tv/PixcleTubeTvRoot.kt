@@ -311,7 +311,6 @@ fun PixcleTubeTvRoot(
                 onSelectSkipSeconds = viewModel::setSkipSeconds,
                 onToggleStartAudioOnly = viewModel::setStartAudioOnly,
                 onToggleAmbientMode = viewModel::setAmbientModeEnabled,
-                onSetRefractionLevel = viewModel::setEdgeRefractionLevel,
                 onClearHistory = viewModel::clearHistory,
                 onClearSearchHistory = viewModel::clearSearchHistory,
                 onClose = viewModel::closeSettings

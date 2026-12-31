@@ -6,14 +6,23 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.Request
+import java.util.Collections
+import java.util.LinkedHashMap
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Thread-safe in-memory cache + lightweight asynchronous resolver for YouTube channel avatars
+ * Thread-safe bounded LRU cache + lightweight asynchronous resolver for YouTube channel avatars
  * so every video card displays the channel icon even when feed endpoints omit uploaderAvatars.
  */
 object ChannelAvatarCache {
-    private val cache = ConcurrentHashMap<String, String>()
+    private const val MAX_ENTRIES = 300
+    private val cache: MutableMap<String, String> = Collections.synchronizedMap(
+        object : LinkedHashMap<String, String>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
+                return size > MAX_ENTRIES
+            }
+        }
+    )
     private val inFlight = ConcurrentHashMap<String, Boolean>()
     private val gate = Semaphore(permits = 3)
 

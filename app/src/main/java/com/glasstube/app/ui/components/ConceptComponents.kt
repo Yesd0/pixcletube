@@ -400,16 +400,14 @@ fun SlidingUnderlineTabItem(
 }
 
 /**
- * Crisp monochrome Subscribe pill: pure white (#F5F5F7) with black text when unsubscribed,
- * bursting with an expanding ring + radial sparkle dots and tactile spring pop on subscribe,
- * settling into a calm dark outlined pill with a crisp white checkmark.
+ * Full-width-capable monochrome Subscribe pill with unclipped front-layer burst effect.
  */
 @Composable
 fun SubscribeRedButton(
     isSubscribed: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    height: Dp = 38.dp
+    height: Dp = 40.dp
 ) {
     val bgColor by animateColorAsState(
         targetValue = if (isSubscribed) Color(0xFF141417) else Color(0xFFF5F5F7),
@@ -430,17 +428,19 @@ fun SubscribeRedButton(
     val burstProgress = remember { Animatable(0f) }
     val popScale = remember { Animatable(1f) }
     var prevSubscribed by remember { mutableStateOf(isSubscribed) }
+    var burstTicket by remember { mutableStateOf(0) }
 
     LaunchedEffect(isSubscribed) {
         if (isSubscribed && !prevSubscribed) {
-            popScale.snapTo(0.88f)
+            burstTicket++
+            popScale.snapTo(0.86f)
             popScale.animateTo(
                 targetValue = 1.07f,
                 animationSpec = tween(140, easing = CubicBezierEasing(0.2f, 0f, 0.2f, 1f))
             )
             popScale.animateTo(
                 targetValue = 1.0f,
-                animationSpec = spring(dampingRatio = 0.55f, stiffness = Spring.StiffnessMedium)
+                animationSpec = spring(dampingRatio = 0.52f, stiffness = Spring.StiffnessMedium)
             )
         } else if (!isSubscribed && prevSubscribed) {
             popScale.snapTo(0.93f)
@@ -449,61 +449,27 @@ fun SubscribeRedButton(
         prevSubscribed = isSubscribed
     }
 
-    // Track explicit click trigger so burst plays reliably on every subscribe tap
-    var burstTicket by remember { mutableStateOf(0) }
     LaunchedEffect(burstTicket) {
         if (burstTicket > 0) {
             burstProgress.snapTo(0f)
             burstProgress.animateTo(
                 targetValue = 1f,
-                animationSpec = tween(durationMillis = 580, easing = CubicBezierEasing(0.16f, 1f, 0.3f, 1f))
+                animationSpec = tween(durationMillis = 620, easing = CubicBezierEasing(0.16f, 1f, 0.3f, 1f))
             )
         }
     }
 
     val checkScale by animateFloatAsState(
         targetValue = if (isSubscribed) 1f else 0f,
-        animationSpec = spring(dampingRatio = 0.55f, stiffness = Spring.StiffnessMedium),
+        animationSpec = spring(dampingRatio = 0.52f, stiffness = Spring.StiffnessMedium),
         label = "subCheckScale"
     )
 
     Box(
-        modifier = modifier,
+        modifier = modifier.graphicsLayer { clip = false },
+        propagateMinConstraints = true,
         contentAlignment = Alignment.Center
     ) {
-        // Expanding monochrome ring + 8 subtle radial sparkle particles on subscribe
-        val p = burstProgress.value
-        if (p in 0.01f..0.99f) {
-            Canvas(modifier = Modifier.matchParentSize()) {
-                val alpha = (1f - p).coerceIn(0f, 1f)
-                val expandX = p * 22.dp.toPx()
-                val expandY = p * 14.dp.toPx()
-                drawRoundRect(
-                    color = Color.White.copy(alpha = alpha * 0.55f),
-                    topLeft = Offset(-expandX / 2f, -expandY / 2f),
-                    size = Size(size.width + expandX, size.height + expandY),
-                    cornerRadius = CornerRadius((size.height + expandY) / 2f),
-                    style = Stroke(width = (1.8f * alpha + 0.4f).dp.toPx())
-                )
-                val cx = size.width / 2f
-                val cy = size.height / 2f
-                val rxBase = size.width * 0.48f
-                val ryBase = size.height * 0.56f
-                val travel = p * 20.dp.toPx()
-                for (i in 0 until 8) {
-                    val angle = (i * (2.0 * PI / 8.0)) + 0.35
-                    val px = cx + ((rxBase + travel) * cos(angle)).toFloat()
-                    val py = cy + ((ryBase + travel * 0.72f) * sin(angle)).toFloat()
-                    val r = (3.2f * (1f - p * 0.75f)).dp.toPx()
-                    drawCircle(
-                        color = Color.White.copy(alpha = alpha * 0.85f),
-                        radius = r,
-                        center = Offset(px, py)
-                    )
-                }
-            }
-        }
-
         Row(
             modifier = Modifier
                 .height(height)
@@ -520,7 +486,7 @@ fun SubscribeRedButton(
                     }
                     onClick()
                 }
-                .padding(horizontal = 20.dp),
+                .padding(horizontal = 22.dp),
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -530,13 +496,13 @@ fun SubscribeRedButton(
                     contentDescription = null,
                     tint = labelColor,
                     modifier = Modifier
-                        .size(15.dp)
+                        .size(16.dp)
                         .graphicsLayer {
                             scaleX = checkScale
                             scaleY = checkScale
                         }
                 )
-                Spacer(modifier = Modifier.width(5.dp))
+                Spacer(modifier = Modifier.width(6.dp))
             }
             Text(
                 text = if (isSubscribed) "Subscribed" else "Subscribe",
@@ -547,6 +513,64 @@ fun SubscribeRedButton(
                 maxLines = 1,
                 softWrap = false
             )
+        }
+
+        // Paint burst overlay ABOVE the pill so ring, flash, and radial particles are clearly visible
+        val p = burstProgress.value
+        if (p in 0.01f..0.99f) {
+            Canvas(
+                modifier = Modifier
+                    .matchParentSize()
+                    .graphicsLayer { clip = false }
+            ) {
+                val fade = (1f - p).coerceIn(0f, 1f)
+                val flashAlpha = ((1f - p * 2.2f).coerceIn(0f, 1f)) * 0.55f
+                if (flashAlpha > 0.01f) {
+                    drawRoundRect(
+                        color = Color.White.copy(alpha = flashAlpha),
+                        cornerRadius = CornerRadius(size.height / 2f)
+                    )
+                }
+
+                val outerExpandX = p * 22.dp.toPx()
+                val outerExpandY = p * 18.dp.toPx()
+                drawRoundRect(
+                    color = Color.White.copy(alpha = fade * 0.90f),
+                    topLeft = Offset(-outerExpandX / 2f, -outerExpandY / 2f),
+                    size = Size(size.width + outerExpandX, size.height + outerExpandY),
+                    cornerRadius = CornerRadius((size.height + outerExpandY) / 2f),
+                    style = Stroke(width = (2.4f * fade + 0.5f).dp.toPx())
+                )
+
+                val innerP = (p * 0.65f).coerceIn(0f, 1f)
+                val innerX = innerP * 10.dp.toPx()
+                val innerY = innerP * 9.dp.toPx()
+                drawRoundRect(
+                    color = Color.White.copy(alpha = fade * 0.45f),
+                    topLeft = Offset(-innerX / 2f, -innerY / 2f),
+                    size = Size(size.width + innerX, size.height + innerY),
+                    cornerRadius = CornerRadius((size.height + innerY) / 2f),
+                    style = Stroke(width = (1.1f * fade + 0.3f).dp.toPx())
+                )
+
+                val cx = size.width / 2f
+                val cy = size.height / 2f
+                val rxBase = size.width * 0.46f
+                val ryBase = size.height * 0.50f
+                val travel = p * 16.dp.toPx()
+                val count = 12
+                for (i in 0 until count) {
+                    val angle = (i * (2.0 * PI / count)) + 0.2
+                    val px = cx + ((rxBase + travel) * cos(angle)).toFloat()
+                    val py = cy + ((ryBase + travel * 0.72f) * sin(angle)).toFloat()
+                    val radius = (3.4f * (1f - p * 0.65f)).dp.toPx()
+                    drawCircle(
+                        color = Color.White.copy(alpha = fade * 0.95f),
+                        radius = radius,
+                        center = Offset(px, py)
+                    )
+                }
+            }
         }
     }
 }

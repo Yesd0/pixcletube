@@ -47,6 +47,7 @@ data class PlayerUiState(
     val isOffline: Boolean = false,
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = false,
+    val isEnded: Boolean = false,
     val isLoadingStream: Boolean = false,
     val positionMs: Long = 0L,
     val bufferedPositionMs: Long = 0L,
@@ -112,20 +113,46 @@ class PlayerManager(
     private var wasInterruptedByNetwork: Boolean = false
     private var activeIsHls: Boolean = false
     private var justRecoveredMessage: String? = null
+    private var lastRecordedSignalKey: String? = null
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-            _uiState.update { it.copy(isPlaying = isPlaying) }
+            _uiState.update { it.copy(isPlaying = isPlaying, isEnded = if (isPlaying) false else it.isEnded) }
             if (isPlaying) {
                 startProgressTicker()
             } else {
                 progressTickerJob?.cancel()
-                persistCurrentPosition()
+                persistCurrentPosition(recordSignal = true)
             }
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             val state = _uiState.value
+            val controller = _controllerFlow.value
+            val safeDuration = runCatching {
+                controller?.duration?.takeIf { it > 0 }
+            }.getOrNull() ?: state.durationMs
+
+            if (playbackState == Player.STATE_ENDED) {
+                stallWatchdogJob?.cancel()
+                progressTickerJob?.cancel()
+                recoveryAttempts = 0
+                val endPos = if (safeDuration > 0L) safeDuration else state.positionMs
+                _uiState.update {
+                    it.copy(
+                        isPlaying = false,
+                        isBuffering = false,
+                        isEnded = true,
+                        positionMs = endPos,
+                        durationMs = safeDuration,
+                        guardianStatus = null,
+                        errorMessage = null
+                    )
+                }
+                persistCurrentPosition(recordSignal = true, forceCompleted = true)
+                return
+            }
+
             if (playbackState == Player.STATE_READY) {
                 initialLoadCompleted = true
                 stallWatchdogJob?.cancel()
@@ -141,9 +168,13 @@ class PlayerManager(
                 }
             }
             val buffering = playbackState == Player.STATE_BUFFERING
-            val duration = _controllerFlow.value?.duration?.takeIf { it > 0 }
-                ?: state.durationMs
-            _uiState.update { it.copy(isBuffering = buffering, durationMs = duration) }
+            _uiState.update {
+                it.copy(
+                    isBuffering = buffering,
+                    isEnded = false,
+                    durationMs = safeDuration
+                )
+            }
             if (buffering && !state.isOffline && state.activeVideo != null) {
                 startStallWatchdog()
                 if (initialLoadCompleted) {
@@ -156,8 +187,27 @@ class PlayerManager(
 
         override fun onPlayerError(error: PlaybackException) {
             stallWatchdogJob?.cancel()
+            progressTickerJob?.cancel()
             val state = _uiState.value
             val details = state.activeVideo
+            val controller = _controllerFlow.value
+            val safePos = runCatching { controller?.currentPosition ?: state.positionMs }.getOrDefault(state.positionMs)
+            val safeDur = runCatching { controller?.duration?.takeIf { it > 0L } ?: state.durationMs }.getOrDefault(state.durationMs)
+            // Treat trailing EOF CDN failures (e.g. 403/416 on final range byte) as a clean video completion.
+            if (details != null && !details.isLive && safeDur > 5_000L && safePos >= safeDur - 1_500L) {
+                _uiState.update {
+                    it.copy(
+                        isPlaying = false,
+                        isBuffering = false,
+                        isEnded = true,
+                        positionMs = safeDur,
+                        guardianStatus = null,
+                        errorMessage = null
+                    )
+                }
+                persistCurrentPosition(recordSignal = true, forceCompleted = true)
+                return
+            }
             if (!state.isOffline && details != null) {
                 val codecFam = playbackGuardian.codecFamily(state.selectedQuality, activeIsHls)
                 val isHttpOrExpired = error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
@@ -493,8 +543,10 @@ class PlayerManager(
         preferredAudioCode: String = "default"
     ) {
         // Persist watch signal for the video being replaced before starting the next one
-        persistCurrentPosition()
+        persistCurrentPosition(recordSignal = true)
+        lastRecordedSignalKey = null
         streamLoadJob?.cancel()
+        heatmapLoadJob?.cancel()
         stallWatchdogJob?.cancel()
         guardianClearJob?.cancel()
         liveBackupStage = 0
@@ -511,6 +563,7 @@ class PlayerManager(
                 isLoadingStream = true,
                 isExpanded = true,
                 isOffline = false,
+                isEnded = false,
                 offlineDownload = null,
                 guardianStatus = null,
                 errorMessage = null
@@ -642,6 +695,7 @@ class PlayerManager(
                 selectedAudio = null,
                 isAudioOnly = download.isAudioOnly || videoUri == null,
                 isOffline = true,
+                isEnded = false,
                 isLoadingStream = false,
                 isExpanded = true,
                 durationMs = download.durationSeconds * 1000L,
@@ -764,24 +818,40 @@ class PlayerManager(
 
     fun togglePlayPause() {
         val controller = _controllerFlow.value ?: return
-        if (controller.isPlaying) controller.pause() else controller.play()
+        if (!controller.isConnected) return
+        runCatching {
+            when {
+                controller.playbackState == Player.STATE_ENDED || _uiState.value.isEnded -> {
+                    _uiState.update { it.copy(isEnded = false, positionMs = 0L, errorMessage = null) }
+                    controller.seekTo(0L)
+                    controller.play()
+                }
+                controller.isPlaying -> controller.pause()
+                else -> controller.play()
+            }
+        }
     }
 
     fun pauseIfPlaying() {
         val controller = _controllerFlow.value ?: return
-        if (controller.isPlaying) controller.pause()
+        if (!controller.isConnected) return
+        runCatching { if (controller.isPlaying) controller.pause() }
     }
 
     fun seekTo(positionMs: Long) {
         val clamped = positionMs.coerceAtLeast(0L)
-        _controllerFlow.value?.seekTo(clamped)
-        _uiState.update { it.copy(positionMs = clamped) }
+        _controllerFlow.value?.takeIf { it.isConnected }?.let { controller ->
+            runCatching { controller.seekTo(clamped) }
+        }
+        _uiState.update { it.copy(positionMs = clamped, isEnded = false) }
     }
 
     fun skipBy(deltaMs: Long) {
         val controller = _controllerFlow.value ?: return
-        val duration = controller.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
-        val target = (controller.currentPosition + deltaMs).coerceIn(0L, duration)
+        if (!controller.isConnected) return
+        val duration = runCatching { controller.duration }.getOrDefault(0L).takeIf { it > 0 } ?: Long.MAX_VALUE
+        val current = runCatching { controller.currentPosition }.getOrDefault(_uiState.value.positionMs)
+        val target = (current + deltaMs).coerceIn(0L, duration)
         seekTo(target)
     }
 
@@ -799,13 +869,19 @@ class PlayerManager(
 
     fun stopAndClose() {
         streamLoadJob?.cancel()
+        heatmapLoadJob?.cancel()
         progressTickerJob?.cancel()
         stallWatchdogJob?.cancel()
         guardianClearJob?.cancel()
         wasInterruptedByNetwork = false
-        persistCurrentPosition()
-        _controllerFlow.value?.stop()
-        _controllerFlow.value?.clearMediaItems()
+        persistCurrentPosition(recordSignal = true)
+        lastRecordedSignalKey = null
+        _controllerFlow.value?.takeIf { it.isConnected }?.let { controller ->
+            runCatching {
+                controller.stop()
+                controller.clearMediaItems()
+            }
+        }
         _uiState.value = PlayerUiState()
     }
 
@@ -979,15 +1055,21 @@ class PlayerManager(
         progressTickerJob = scope.launch {
             while (isActive) {
                 val controller = _controllerFlow.value
-                if (controller != null) {
-                    val pos = controller.currentPosition.coerceAtLeast(0L)
-                    val buffered = controller.bufferedPosition.coerceAtLeast(pos)
-                    val dur = controller.duration.takeIf { it > 0 } ?: _uiState.value.durationMs
-                    _uiState.update { it.copy(positionMs = pos, bufferedPositionMs = buffered, durationMs = dur) }
-                    val now = System.currentTimeMillis()
-                    if (now - lastPersistedAtMs >= 5_000L) {
-                        lastPersistedAtMs = now
-                        persistCurrentPosition()
+                if (controller != null && controller.isConnected) {
+                    val snapshot = runCatching {
+                        val pos = controller.currentPosition.coerceAtLeast(0L)
+                        val buffered = controller.bufferedPosition.coerceAtLeast(pos)
+                        val dur = controller.duration.takeIf { it > 0 } ?: _uiState.value.durationMs
+                        Triple(pos, buffered, dur)
+                    }.getOrNull()
+                    if (snapshot != null) {
+                        val (pos, buffered, dur) = snapshot
+                        _uiState.update { it.copy(positionMs = pos, bufferedPositionMs = buffered, durationMs = dur) }
+                        val now = System.currentTimeMillis()
+                        if (now - lastPersistedAtMs >= 5_000L) {
+                            lastPersistedAtMs = now
+                            persistCurrentPosition(recordSignal = false)
+                        }
                     }
                 }
                 delay(500L)
@@ -995,19 +1077,44 @@ class PlayerManager(
         }
     }
 
-    private fun persistCurrentPosition() {
+    private fun persistCurrentPosition(recordSignal: Boolean = false, forceCompleted: Boolean = false) {
         val video = _uiState.value.activeVideo ?: return
-        val pos = _controllerFlow.value?.currentPosition ?: _uiState.value.positionMs
-        recommendationEngine.recordWatchSignal(
-            videoUrl = video.url,
-            title = video.title,
-            channelUrl = video.channelUrl,
-            channelName = video.channelName,
-            positionMs = pos,
-            durationSeconds = video.durationSeconds
-        )
+        val controller = _controllerFlow.value
+        val rawPos = runCatching {
+            if (controller != null && controller.isConnected) controller.currentPosition else _uiState.value.positionMs
+        }.getOrDefault(_uiState.value.positionMs)
+        val pos = if (forceCompleted && video.durationSeconds > 0L) video.durationSeconds * 1000L else rawPos.coerceAtLeast(0L)
+        val signalKey = if (recordSignal) {
+            val ratio = if (video.durationSeconds > 5L) {
+                (pos / 1000.0 / video.durationSeconds.toDouble()).coerceIn(0.0, 1.0)
+            } else 0.35
+            val tier = when {
+                forceCompleted || ratio > 0.70 -> "COMPLETE"
+                ratio >= 0.20 -> "PARTIAL"
+                else -> "SKIP"
+            }
+            "${video.url}|$tier"
+        } else null
+        val shouldEmitSignal = signalKey != null && signalKey != lastRecordedSignalKey
+        if (shouldEmitSignal) {
+            lastRecordedSignalKey = signalKey
+        }
         scope.launch(Dispatchers.IO) {
-            watchHistoryDao.updatePosition(video.url, pos)
+            if (shouldEmitSignal) {
+                runCatching {
+                    recommendationEngine.recordWatchSignal(
+                        videoUrl = video.url,
+                        title = video.title,
+                        channelUrl = video.channelUrl,
+                        channelName = video.channelName,
+                        positionMs = pos,
+                        durationSeconds = video.durationSeconds
+                    )
+                }
+            }
+            runCatching {
+                watchHistoryDao.updatePosition(video.url, pos)
+            }
         }
     }
 

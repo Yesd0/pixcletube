@@ -326,9 +326,10 @@ fun ShortsScreen(
                 if (vid == curVid) currentUpdated = updated
             }
         }
-        if (curVid != null && currentUpdated != null && isTabActive) {
+        val updatedSource = currentUpdated
+        if (curVid != null && updatedSource != null && isTabActive) {
             val pos = shortsPlayer.currentPosition.coerceAtLeast(0L)
-            buildAndStartSource(curVid, currentUpdated!!, pos)
+            buildAndStartSource(curVid, updatedSource, pos)
         }
     }
 

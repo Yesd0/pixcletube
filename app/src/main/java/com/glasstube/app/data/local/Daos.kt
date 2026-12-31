@@ -38,8 +38,8 @@ interface WatchHistoryDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: WatchHistoryEntity)
 
-    @Query("UPDATE watch_history SET positionMs = :positionMs, watchedAt = :watchedAt WHERE videoUrl = :videoUrl")
-    suspend fun updatePosition(videoUrl: String, positionMs: Long, watchedAt: Long = System.currentTimeMillis())
+    @Query("UPDATE watch_history SET positionMs = :positionMs WHERE videoUrl = :videoUrl")
+    suspend fun updatePosition(videoUrl: String, positionMs: Long)
 
     @Query("DELETE FROM watch_history WHERE videoUrl = :videoUrl")
     suspend fun delete(videoUrl: String)

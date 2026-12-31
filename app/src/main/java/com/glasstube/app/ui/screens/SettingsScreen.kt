@@ -30,8 +30,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AddToHomeScreen
 import androidx.compose.material.icons.rounded.Apps
-import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.BlurOn
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Info
@@ -43,14 +41,11 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -59,7 +54,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
@@ -73,19 +67,14 @@ import com.glasstube.app.data.extractor.AudioTrackPreferences
 import com.glasstube.app.data.extractor.ContentRegions
 import com.glasstube.app.data.local.AppIconOption
 import com.glasstube.app.data.local.AppSettingsState
-import com.glasstube.app.data.local.GlassPreset
 import com.glasstube.app.ui.theme.AmbientMonochromeBackdrop
 import com.glasstube.app.ui.theme.FrostedGlassCard
 import com.glasstube.app.ui.theme.MonochromeColors
 import com.glasstube.app.ui.theme.MonochromeGlassPill
-import com.glasstube.app.ui.theme.liquidGlassOverlay
-import dev.chrisbanes.haze.hazeSource
-import dev.chrisbanes.haze.rememberHazeState
-import kotlin.math.roundToInt
 
 /**
- * Clean, categorized mobile Settings screen with calculated visual hierarchy,
- * live adjustable frosted-glass preview, and safe inline history confirmation.
+ * Clean, categorized mobile Settings screen containing only active controls:
+ * playback defaults, audio language preferences, region, app icon, and local data.
  */
 @Composable
 fun SettingsScreen(
@@ -102,10 +91,6 @@ fun SettingsScreen(
     onToggleAutoPip: (Boolean) -> Unit,
     onToggleStartAudioOnly: (Boolean) -> Unit,
     onToggleAmbientMode: (Boolean) -> Unit = {},
-    onApplyGlassPreset: (GlassPreset) -> Unit = {},
-    onSetFrostedBlurDp: (Float) -> Unit = {},
-    onSetGlassOpacity: (Float) -> Unit = {},
-    onSetRefractionLevel: (Float) -> Unit,
     onClearHistory: () -> Unit,
     onClearSearchHistory: () -> Unit,
     onClose: () -> Unit,
@@ -120,14 +105,8 @@ fun SettingsScreen(
         if (uri != null) onUploadCustomIcon(uri)
     }
 
-    var blurDraft by remember(state.frostedBlurDp) { mutableFloatStateOf(state.frostedBlurDp) }
-    var opacityDraft by remember(state.glassOpacity) { mutableFloatStateOf(state.glassOpacity) }
-    var refractionDraft by remember(state.edgeRefractionLevel) { mutableFloatStateOf(state.edgeRefractionLevel) }
     var confirmClearWatch by remember { mutableStateOf(false) }
     var confirmClearSearch by remember { mutableStateOf(false) }
-
-    val previewHazeState = rememberHazeState()
-    val activePreset = GlassPreset.fromId(state.glassPresetId)
 
     Box(modifier = modifier.fillMaxSize()) {
         AmbientMonochromeBackdrop()
@@ -162,7 +141,7 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold)
                     )
                     Text(
-                        text = "Appearance, glass optics, playback & privacy",
+                        text = "Playback, region, app icon & privacy",
                         style = MaterialTheme.typography.labelSmall,
                         color = MonochromeColors.Silver
                     )
@@ -177,146 +156,7 @@ fun SettingsScreen(
                     .padding(horizontal = 16.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp)
             ) {
-                // 1. Dock Liquid Glass
-                SettingsSection(
-                    icon = Icons.Rounded.BlurOn,
-                    title = "Dock Liquid Glass",
-                    subtitle = activePreset.description
-                ) {
-                    // Live Frosted / Liquid Glass Preview Box
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(92.dp)
-                            .clip(RoundedCornerShape(16.dp))
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .hazeSource(previewHazeState)
-                                .background(
-                                    Brush.linearGradient(
-                                        listOf(
-                                            Color(0xFF0E0E12),
-                                            Color(0xFF42424E),
-                                            Color(0xFF0B0B0F),
-                                            Color(0xFF6B6B7A)
-                                        )
-                                    )
-                                )
-                        ) {
-                            Canvas(modifier = Modifier.fillMaxSize()) {
-                                val step = size.width / 8f
-                                for (i in 0..8) {
-                                    drawRect(
-                                        color = if (i % 2 == 0) Color(0x35FFFFFF) else Color(0x10000000),
-                                        topLeft = Offset(i * step, 0f),
-                                        size = Size(step * 0.55f, size.height)
-                                    )
-                                }
-                                drawCircle(
-                                    color = Color(0x88FFFFFF),
-                                    radius = size.height * 0.42f,
-                                    center = Offset(size.width * 0.78f, size.height * 0.48f)
-                                )
-                                drawCircle(
-                                    color = Color(0x55FFFFFF),
-                                    radius = size.height * 0.28f,
-                                    center = Offset(size.width * 0.20f, size.height * 0.56f)
-                                )
-                            }
-                        }
-
-                        Row(
-                            modifier = Modifier
-                                .align(Alignment.Center)
-                                .padding(horizontal = 18.dp)
-                                .liquidGlassOverlay(
-                                    hazeState = previewHazeState,
-                                    shape = RoundedCornerShape(20.dp),
-                                    edgeRefractionWidth = 14.dp,
-                                    refractionMultiplier = refractionDraft,
-                                    overrideBlurDp = blurDraft,
-                                    overrideOpacity = opacityDraft
-                                )
-                                .padding(horizontal = 18.dp, vertical = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.AutoAwesome,
-                                contentDescription = null,
-                                tint = MonochromeColors.PureLight,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                                text = "Live Glass Preview • ${blurDraft.roundToInt()}dp blur",
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
-                            )
-                        }
-                    }
-
-                    // Preset chips
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        GlassPreset.entries.forEach { preset ->
-                            MonochromeGlassPill(
-                                label = preset.label,
-                                selected = state.glassPresetId == preset.id,
-                                onClick = {
-                                    blurDraft = preset.blurDp
-                                    opacityDraft = preset.opacity
-                                    refractionDraft = preset.refraction
-                                    onApplyGlassPreset(preset)
-                                }
-                            )
-                        }
-                    }
-
-                    HorizontalDivider(thickness = 0.6.dp, color = MonochromeColors.SpecularDim)
-
-                    SettingSliderRow(
-                        label = "Frosted Glass Blur",
-                        valueText = if (blurDraft < 0.5f) "Off" else "${blurDraft.roundToInt()} dp",
-                        value = blurDraft,
-                        valueRange = 0f..28f,
-                        onValueChange = { blurDraft = it },
-                        onValueChangeFinished = { onSetFrostedBlurDp(blurDraft) }
-                    )
-
-                    SettingSliderRow(
-                        label = "Glass Tint Opacity",
-                        valueText = "${(opacityDraft * 100).roundToInt()}%",
-                        value = opacityDraft,
-                        valueRange = 0.05f..0.92f,
-                        onValueChange = { opacityDraft = it },
-                        onValueChangeFinished = { onSetGlassOpacity(opacityDraft) }
-                    )
-
-                    SettingSliderRow(
-                        label = "Liquid Light Bending",
-                        valueText = if (refractionDraft < 0.05f) "Off" else "${(refractionDraft * 100).roundToInt()}%",
-                        value = refractionDraft,
-                        valueRange = 0f..1.4f,
-                        onValueChange = { refractionDraft = it },
-                        onValueChangeFinished = { onSetRefractionLevel(refractionDraft) }
-                    )
-
-                    HorizontalDivider(thickness = 0.6.dp, color = MonochromeColors.SpecularDim)
-
-                    SettingsToggleRow(
-                        title = "Landscape Ambient Glow",
-                        subtitle = "Soft color glow behind fullscreen video",
-                        checked = state.ambientModeEnabled,
-                        onCheckedChange = onToggleAmbientMode
-                    )
-                }
-
-                // 2. Video & Playback
+                // 1. Video & Playback
                 SettingsSection(
                     icon = Icons.Rounded.PlayCircle,
                     title = "Video & Playback",
@@ -405,6 +245,13 @@ fun SettingsScreen(
                         subtitle = "Save data by launching streams without video frames",
                         checked = state.startAudioOnly,
                         onCheckedChange = onToggleStartAudioOnly
+                    )
+
+                    SettingsToggleRow(
+                        title = "Landscape Ambient Glow",
+                        subtitle = "Soft color glow behind fullscreen video",
+                        checked = state.ambientModeEnabled,
+                        onCheckedChange = onToggleAmbientMode
                     )
                 }
 
@@ -656,31 +503,6 @@ private fun SettingsLabeledValue(label: String, value: String) {
             text = value,
             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
             color = MonochromeColors.PureLight
-        )
-    }
-}
-
-@Composable
-private fun SettingSliderRow(
-    label: String,
-    valueText: String,
-    value: Float,
-    valueRange: ClosedFloatingPointRange<Float>,
-    onValueChange: (Float) -> Unit,
-    onValueChangeFinished: () -> Unit
-) {
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        SettingsLabeledValue(label, valueText)
-        Slider(
-            value = value.coerceIn(valueRange.start, valueRange.endInclusive),
-            onValueChange = onValueChange,
-            onValueChangeFinished = onValueChangeFinished,
-            valueRange = valueRange,
-            colors = SliderDefaults.colors(
-                thumbColor = MonochromeColors.PureLight,
-                activeTrackColor = MonochromeColors.PureLight,
-                inactiveTrackColor = Color(0xFF282832)
-            )
         )
     }
 }

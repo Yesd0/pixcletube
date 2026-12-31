@@ -343,8 +343,9 @@ fun TvShortsScreen(
                 if (vid == curVid) currentUpdated = updated
             }
         }
-        if (curVid != null && currentUpdated != null && isTabActive) {
-            buildAndStartSource(curVid, currentUpdated!!, shortsPlayer.currentPosition.coerceAtLeast(0L))
+        val updatedSource = currentUpdated
+        if (curVid != null && updatedSource != null && isTabActive) {
+            buildAndStartSource(curVid, updatedSource, shortsPlayer.currentPosition.coerceAtLeast(0L))
         }
     }
 

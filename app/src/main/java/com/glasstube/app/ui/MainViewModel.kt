@@ -29,8 +29,8 @@ import com.glasstube.app.data.extractor.VideoStreamOption
 import com.glasstube.app.data.local.AppIconOption
 import com.glasstube.app.data.local.AppSettingsState
 import com.glasstube.app.data.local.DownloadEntity
-import com.glasstube.app.data.local.GlassPreset
 import com.glasstube.app.data.local.PlaylistEntity
+import com.glasstube.app.util.VideoCode
 import com.glasstube.app.data.local.PlaylistItemEntity
 import com.glasstube.app.data.local.SearchHistoryEntity
 import com.glasstube.app.data.local.SubscriptionEntity
@@ -549,8 +549,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         repository.setContentRegion(clean)
         youtubeWebRepository.setContentRegion(clean)
         shortsRepository.setContentRegion(clean)
-        if (!_searchState.value.activeQuery.isNullOrBlank()) {
-            submitSearch(_searchState.value.activeQuery!!)
+        val activeQuery = _searchState.value.activeQuery
+        if (!activeQuery.isNullOrBlank()) {
+            submitSearch(activeQuery)
         }
         val activeFilter = _homeState.value.activeFilterKey
         if (activeFilter != "for_you") {
@@ -561,10 +562,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setAutoPip(enabled: Boolean) = settingsRepository.setAutoPip(enabled)
     fun setStartAudioOnly(enabled: Boolean) = settingsRepository.setStartAudioOnly(enabled)
     fun setAmbientModeEnabled(enabled: Boolean) = settingsRepository.setAmbientModeEnabled(enabled)
-    fun applyGlassPreset(preset: GlassPreset) = settingsRepository.applyGlassPreset(preset)
-    fun setFrostedBlurDp(blurDp: Float) = settingsRepository.setFrostedBlurDp(blurDp)
-    fun setGlassOpacity(opacity: Float) = settingsRepository.setGlassOpacity(opacity)
-    fun setEdgeRefractionLevel(level: Float) = settingsRepository.setEdgeRefractionLevel(level)
+    fun showToast(message: String) = showFeedback(message)
 
     fun clearSearchHistory() {
         viewModelScope.launch { database.searchHistoryDao().clearAll() }
@@ -1446,6 +1444,69 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return
         suggestionsJob?.cancel()
+        val decodedCodeUrl = VideoCode.decodeToWatchUrl(trimmed)
+        if (decodedCodeUrl != null) {
+            val normalizedCode = VideoCode.normalizeDisplayCode(trimmed) ?: trimmed.uppercase()
+            viewModelScope.launch {
+                database.searchHistoryDao().upsert(SearchHistoryEntity(query = normalizedCode))
+                _searchState.update {
+                    it.copy(
+                        isOpen = true,
+                        query = normalizedCode,
+                        activeQuery = normalizedCode,
+                        continuationQuery = null,
+                        triedContinuationQueries = setOf(normalizedCode.lowercase()),
+                        suggestions = emptyList(),
+                        isLoading = true,
+                        errorMessage = null,
+                        rawVideos = emptyList(),
+                        rawShorts = emptyList(),
+                        rawChannels = emptyList(),
+                        videos = emptyList(),
+                        shorts = emptyList(),
+                        channels = emptyList(),
+                        nextPage = null
+                    )
+                }
+                runCatching {
+                    repository.fetchVideoDetails(decodedCodeUrl)
+                }.onSuccess { details ->
+                    val matched = VideoItem(
+                        url = details.url,
+                        title = details.title,
+                        channelName = details.channelName,
+                        channelUrl = details.channelUrl,
+                        thumbnailUrl = details.thumbnailUrl,
+                        channelAvatarUrl = details.channelAvatarUrl,
+                        durationSeconds = details.durationSeconds,
+                        viewCount = details.viewCount,
+                        uploadedText = details.uploadDate,
+                        isLive = details.isLive
+                    )
+                    _searchState.update { current ->
+                        current.copy(
+                            rawVideos = listOf(matched),
+                            rawShorts = emptyList(),
+                            rawChannels = emptyList(),
+                            videos = listOf(matched),
+                            shorts = emptyList(),
+                            channels = emptyList(),
+                            nextPage = null,
+                            isLoading = false,
+                            errorMessage = null
+                        )
+                    }
+                }.onFailure {
+                    _searchState.update { current ->
+                        current.copy(
+                            isLoading = false,
+                            errorMessage = "No playable video found for code $normalizedCode"
+                        )
+                    }
+                }
+            }
+            return
+        }
         val typeFilter = _searchState.value.typeFilter
 
         viewModelScope.launch {
@@ -1499,6 +1560,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun loadMoreSearch() {
         val state = _searchState.value
         val baseQuery = state.activeQuery ?: return
+        if (VideoCode.isValidCode(baseQuery)) return
         if (state.isLoading || state.isLoadingMore) return
 
         viewModelScope.launch {
