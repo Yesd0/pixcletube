@@ -13,6 +13,7 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.glasstube.app.data.extractor.AudioStreamOption
 import com.glasstube.app.data.extractor.AudioTrackPreferences
+import com.glasstube.app.data.extractor.CodecSupportHelper
 import com.glasstube.app.data.extractor.RecommendationEngine
 import com.glasstube.app.data.extractor.VideoDetails
 import com.glasstube.app.data.extractor.VideoStreamOption
@@ -98,6 +99,7 @@ class PlayerManager(
     private var pendingMediaItem: Pair<MediaItem, Long>? = null
     private var streamLoadJob: Job? = null
     private var heatmapLoadJob: Job? = null
+    private var hdrLoadJob: Job? = null
     private var progressTickerJob: Job? = null
     private var stallWatchdogJob: Job? = null
     private var networkObserverJob: Job? = null
@@ -603,6 +605,7 @@ class PlayerManager(
         lastRecordedSignalKey = null
         streamLoadJob?.cancel()
         heatmapLoadJob?.cancel()
+        hdrLoadJob?.cancel()
         stallWatchdogJob?.cancel()
         guardianClearJob?.cancel()
         liveBackupStage = 0
@@ -700,6 +703,31 @@ class PlayerManager(
                                 if (v != null && v.url == activeUrl) {
                                     st.copy(activeVideo = v.copy(heatmapMarkers = markers))
                                 } else st
+                            }
+                        }
+                    }
+
+                    // On Android 12+ HDR phones, asynchronously enrich original 10-bit HDR streams if omitted by NewPipe
+                    if (CodecSupportHelper.canPlayHdr() && details.videoStreams.none { it.isHdr }) {
+                        hdrLoadJob?.cancel()
+                        hdrLoadJob = scope.launch {
+                            val hdrStreams = repository.fetchHdrStreamsIfAvailable(activeUrl)
+                            if (hdrStreams.isNotEmpty()) {
+                                _uiState.update { st ->
+                                    val v = st.activeVideo
+                                    if (v != null && v.url == activeUrl) {
+                                        val merged = (v.videoStreams + hdrStreams)
+                                            .sortedWith(
+                                                compareByDescending<VideoStreamOption> { it.height }
+                                                    .thenByDescending { it.fps }
+                                                    .thenByDescending { it.isHdr }
+                                                    .thenByDescending { CodecSupportHelper.codecPriority(it.codec) }
+                                                    .thenByDescending { it.bitrate }
+                                            )
+                                            .distinctBy { it.qualityLabel }
+                                        st.copy(activeVideo = v.copy(videoStreams = merged))
+                                    } else st
+                                }
                             }
                         }
                     }
@@ -932,6 +960,7 @@ class PlayerManager(
     fun stopAndClose() {
         streamLoadJob?.cancel()
         heatmapLoadJob?.cancel()
+        hdrLoadJob?.cancel()
         progressTickerJob?.cancel()
         stallWatchdogJob?.cancel()
         guardianClearJob?.cancel()
@@ -1079,6 +1108,7 @@ class PlayerManager(
         client: String = PlaybackGuardian.CLIENT_NEWPIPE
     ): VideoStreamOption? {
         if (options.isEmpty()) return null
+        val sdrPool = options.filterNot { it.isHdr }.ifEmpty { options }
         val targetHeight = when {
             preferredLabel.startsWith("2160") -> 2160
             preferredLabel.startsWith("1080") -> 1080
@@ -1089,13 +1119,13 @@ class PlayerManager(
         }
         if (targetHeight != null) {
             if (preferredLabel.equals("Auto", ignoreCase = true)) {
-                return playbackGuardian.chooseHealthiestQuality(client, options, targetHeight)
+                return playbackGuardian.chooseHealthiestQuality(client, sdrPool, targetHeight)
             }
-            return options.filter { it.height in 1..targetHeight }.maxByOrNull { it.height }
-                ?: options.minByOrNull { it.height }
-                ?: options.first()
+            return sdrPool.filter { it.height in 1..targetHeight }.maxByOrNull { it.height }
+                ?: sdrPool.minByOrNull { it.height }
+                ?: sdrPool.first()
         }
-        return options.firstOrNull { it.height in 720..1080 } ?: options.first()
+        return sdrPool.firstOrNull { it.height in 720..1080 } ?: sdrPool.first()
     }
 
     private fun enqueueInController(item: MediaItem, startPositionMs: Long) {
@@ -1210,6 +1240,7 @@ class PlayerManager(
         progressTickerJob?.cancel()
         streamLoadJob?.cancel()
         heatmapLoadJob?.cancel()
+        hdrLoadJob?.cancel()
         stallWatchdogJob?.cancel()
         networkObserverJob?.cancel()
         guardianClearJob?.cancel()

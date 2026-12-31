@@ -6,8 +6,12 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.view.LayoutInflater
+import android.view.PixelCopy
+import android.view.SurfaceView
 import android.view.TextureView
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
@@ -118,6 +122,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -165,17 +170,23 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import coil3.SingletonImageLoader
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.request.allowHardware
+import coil3.toBitmap
 import com.glasstube.app.R
 import com.glasstube.app.data.account.LiveChatMessage
 import com.glasstube.app.data.account.LiveChatMessageKind
 import com.glasstube.app.data.account.LiveChatMode
 import com.glasstube.app.data.extractor.AudioStreamOption
+import com.glasstube.app.data.extractor.CodecSupportHelper
 import com.glasstube.app.data.extractor.VideoChapter
 import com.glasstube.app.data.extractor.VideoCommentItem
 import com.glasstube.app.data.extractor.VideoDetails
 import com.glasstube.app.data.extractor.VideoItem
 import com.glasstube.app.data.extractor.VideoStreamOption
+import com.glasstube.app.player.AmbientLightEngine
 import com.glasstube.app.player.PlayerUiState
 import com.glasstube.app.ui.CommentsUiState
 import com.glasstube.app.ui.LiveChatUiState
@@ -192,7 +203,9 @@ import com.glasstube.app.util.VideoCode
 import dev.chrisbanes.haze.HazeState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.Locale
+import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -433,39 +446,103 @@ fun ExpandedPlayerScreen(
     var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
     var showLandscapeUpNext by remember { mutableStateOf(false) }
 
-    // Landscape-only ambient colors sampled smoothly from active video frames
-    var rawLeftGlow by remember { mutableStateOf(Color(0xFF1A1A20)) }
-    var rawRightGlow by remember { mutableStateOf(Color(0xFF1A1A20)) }
-    var rawTopGlow by remember { mutableStateOf(Color(0xFF121218)) }
-    var rawBottomGlow by remember { mutableStateOf(Color(0xFF121218)) }
+    val useHdrSurface = remember(state.selectedQuality?.isHdr) {
+        state.selectedQuality?.isHdr == true && CodecSupportHelper.canPlayHdr()
+    }
+    val ambientContext = LocalContext.current
+    val ambientEngine = remember { AmbientLightEngine() }
+    var ambientTransitionMs by remember { mutableIntStateOf(680) }
+    var thumbnailAmbientFrame by remember {
+        mutableStateOf<com.glasstube.app.player.AmbientLightFrame?>(null)
+    }
 
-    val leftGlowColor by animateColorAsState(targetValue = rawLeftGlow, animationSpec = tween(680), label = "ambientLeft")
-    val rightGlowColor by animateColorAsState(targetValue = rawRightGlow, animationSpec = tween(680), label = "ambientRight")
-    val topGlowColor by animateColorAsState(targetValue = rawTopGlow, animationSpec = tween(680), label = "ambientTop")
-    val bottomGlowColor by animateColorAsState(targetValue = rawBottomGlow, animationSpec = tween(680), label = "ambientBottom")
+    // Landscape-only Smart Ambilight colors (HSV clustering, black-bar filter, adaptive scene-cut smoothing)
+    var rawLeftGlow by remember { mutableStateOf(Color(0xFF14141A)) }
+    var rawRightGlow by remember { mutableStateOf(Color(0xFF14141A)) }
+    var rawTopGlow by remember { mutableStateOf(Color(0xFF0E0E13)) }
+    var rawBottomGlow by remember { mutableStateOf(Color(0xFF0E0E13)) }
 
-    LaunchedEffect(state.isFullscreen, state.isPlaying, state.isAudioOnly, state.isInPipMode, ambientModeEnabled, showLandscapeUpNext, playerViewRef) {
+    val leftGlowColor by animateColorAsState(targetValue = rawLeftGlow, animationSpec = tween(ambientTransitionMs), label = "ambientLeft")
+    val rightGlowColor by animateColorAsState(targetValue = rawRightGlow, animationSpec = tween(ambientTransitionMs), label = "ambientRight")
+    val topGlowColor by animateColorAsState(targetValue = rawTopGlow, animationSpec = tween(ambientTransitionMs), label = "ambientTop")
+    val bottomGlowColor by animateColorAsState(targetValue = rawBottomGlow, animationSpec = tween(ambientTransitionMs), label = "ambientBottom")
+
+    // Prepare fallback thumbnail palette once per video for SurfaceView/HDR frames when PixelCopy is blocked
+    LaunchedEffect(state.displayThumbnail, ambientModeEnabled) {
+        thumbnailAmbientFrame = null
+        ambientEngine.reset()
+        val thumb = state.displayThumbnail
+        if (!ambientModeEnabled || thumb.isBlank()) return@LaunchedEffect
+        runCatching {
+            val req = ImageRequest.Builder(ambientContext)
+                .data(thumb)
+                .size(48, 32)
+                .allowHardware(false)
+                .build()
+            val result = SingletonImageLoader.get(ambientContext).execute(req)
+            val bmp = result.image?.toBitmap()
+            if (bmp != null) {
+                thumbnailAmbientFrame = AmbientLightEngine().processBitmap(bmp, isHdr = useHdrSurface)
+            }
+        }
+    }
+
+    LaunchedEffect(state.isFullscreen, state.isPlaying, state.isAudioOnly, state.isInPipMode, ambientModeEnabled, showLandscapeUpNext, playerViewRef, useHdrSurface) {
         if (!state.isFullscreen || state.isAudioOnly || state.isInPipMode || !ambientModeEnabled || showLandscapeUpNext) {
             return@LaunchedEffect
         }
+        val mainHandler = Handler(Looper.getMainLooper())
         while (true) {
-            val tv = playerViewRef?.videoSurfaceView as? TextureView
-            if (tv != null && tv.isAvailable && tv.width > 0 && tv.height > 0) {
-                runCatching {
-                    val bmp = tv.getBitmap(12, 8)
+            var updated = false
+            val surface = playerViewRef?.videoSurfaceView
+            when (surface) {
+                is TextureView -> if (surface.isAvailable && surface.width > 0 && surface.height > 0) {
+                    runCatching {
+                        val bmp = surface.getBitmap(12, 8)
+                        if (bmp != null) {
+                            try {
+                                val frame = ambientEngine.processBitmap(bmp, isHdr = false)
+                                ambientTransitionMs = frame.transitionDurationMs
+                                rawLeftGlow = frame.left
+                                rawRightGlow = frame.right
+                                rawTopGlow = frame.top
+                                rawBottomGlow = frame.bottom
+                                updated = true
+                            } finally {
+                                bmp.recycle()
+                            }
+                        }
+                    }
+                }
+                is SurfaceView -> if (surface.holder.surface.isValid && surface.width > 0 && surface.height > 0) {
+                    val bmp = runCatching { captureSurfaceSample(surface, mainHandler) }.getOrNull()
                     if (bmp != null) {
                         try {
-                            rawLeftGlow = sampleEdgeRegionColor(bmp, 0..1, 1..6)
-                            rawRightGlow = sampleEdgeRegionColor(bmp, 10..11, 1..6)
-                            rawTopGlow = sampleEdgeRegionColor(bmp, 2..9, 0..1)
-                            rawBottomGlow = sampleEdgeRegionColor(bmp, 2..9, 6..7)
+                            if (ambientEngine.hasUsableSignal(bmp)) {
+                                val frame = ambientEngine.processBitmap(bmp, isHdr = true)
+                                ambientTransitionMs = frame.transitionDurationMs
+                                rawLeftGlow = frame.left
+                                rawRightGlow = frame.right
+                                rawTopGlow = frame.top
+                                rawBottomGlow = frame.bottom
+                                updated = true
+                            }
                         } finally {
                             bmp.recycle()
                         }
                     }
                 }
             }
-            delay(if (state.isPlaying) 750L else 1_200L)
+            if (!updated) {
+                thumbnailAmbientFrame?.let { fb ->
+                    ambientTransitionMs = 820
+                    rawLeftGlow = fb.left
+                    rawRightGlow = fb.right
+                    rawTopGlow = fb.top
+                    rawBottomGlow = fb.bottom
+                }
+            }
+            delay(if (state.isPlaying) 650L else 1_200L)
         }
     }
 
@@ -773,46 +850,58 @@ fun ExpandedPlayerScreen(
                         }
                     }
 
-                    AndroidView(
-                        factory = { ctx ->
-                            (LayoutInflater.from(ctx).inflate(R.layout.player_texture_view, null, false) as PlayerView).apply {
-                                useController = false
-                                resizeMode = if (isFillScreenMode) {
+                    val layoutRes = if (useHdrSurface) {
+                        R.layout.player_surface_view
+                    } else {
+                        R.layout.player_texture_view
+                    }
+                    key(useHdrSurface) {
+                        AndroidView(
+                            factory = { ctx ->
+                                (LayoutInflater.from(ctx).inflate(layoutRes, null, false) as PlayerView).apply {
+                                    useController = false
+                                    resizeMode = if (isFillScreenMode) {
+                                        AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                                    } else {
+                                        AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                    }
+                                    setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+                                    setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
+                                    setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                                }.also { playerViewRef = it }
+                            },
+                            update = { view ->
+                                if (playerViewRef !== view) playerViewRef = view
+                                if (view.player !== player) {
+                                    view.player = player
+                                }
+                                view.setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                                view.setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
+                                val targetResize = if (isFillScreenMode) {
                                     AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                                 } else {
                                     AspectRatioFrameLayout.RESIZE_MODE_FIT
                                 }
-                                setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
-                                setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
-                                setBackgroundColor(android.graphics.Color.TRANSPARENT)
-                            }.also { playerViewRef = it }
-                        },
-                        update = { view ->
-                            if (playerViewRef !== view) playerViewRef = view
-                            if (view.player !== player) {
-                                view.player = player
-                            }
-                            view.setBackgroundColor(android.graphics.Color.TRANSPARENT)
-                            view.setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
-                            val targetResize = if (isFillScreenMode) {
-                                AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                            } else {
-                                AspectRatioFrameLayout.RESIZE_MODE_FIT
-                            }
-                            if (view.resizeMode != targetResize) {
-                                view.resizeMode = targetResize
-                            }
-                            view.keepScreenOn = state.isPlaying
-                        },
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer {
-                                scaleX = zoomScale
-                                scaleY = zoomScale
-                                translationX = zoomOffset.x
-                                translationY = zoomOffset.y
-                            }
-                    )
+                                if (view.resizeMode != targetResize) {
+                                    view.resizeMode = targetResize
+                                }
+                                view.keepScreenOn = state.isPlaying
+                            },
+                            onRelease = { oldView ->
+                                if (playerViewRef !== oldView) {
+                                    oldView.player = null
+                                }
+                            },
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    scaleX = zoomScale
+                                    scaleY = zoomScale
+                                    translationX = zoomOffset.x
+                                    translationY = zoomOffset.y
+                                }
+                        )
+                    }
                 }
 
                 if ((state.isBuffering || state.isLoadingStream) && !state.isInPipMode) {
@@ -2803,9 +2892,18 @@ private fun UnifiedPlayerMenuDialog(
                                 onClick = onSelectAutoQuality
                             )
                             activeVideo.videoStreams.forEach { option ->
+                                val sub = buildString {
+                                    append(option.formatName)
+                                    if (option.isHdr) {
+                                        append(" • HDR10/HLG Original")
+                                    } else {
+                                        append(" • ")
+                                        append(if (option.isVideoOnly) "Adaptive HD" else "Progressive")
+                                    }
+                                }
                                 QualityOptionRow(
                                     title = option.qualityLabel,
-                                    subtitle = "${option.formatName} • ${if (option.isVideoOnly) "Adaptive HD" else "Progressive"}",
+                                    subtitle = sub,
                                     isSelected = !state.isAudioOnly && !state.isAutoQuality && option.id == state.selectedQuality?.id,
                                     onClick = { onSelectQuality(option) }
                                 )
@@ -3805,38 +3903,37 @@ private fun ComposerInputRow(
     }
 }
 
-private fun sampleEdgeRegionColor(
-    bmp: Bitmap,
-    xs: IntRange,
-    ys: IntRange
-): Color {
-    var rSum = 0L
-    var gSum = 0L
-    var bSum = 0L
-    var count = 0
-    for (x in xs) {
-        if (x !in 0 until bmp.width) continue
-        for (y in ys) {
-            if (y !in 0 until bmp.height) continue
-            val px = bmp.getPixel(x, y)
-            rSum += android.graphics.Color.red(px)
-            gSum += android.graphics.Color.green(px)
-            bSum += android.graphics.Color.blue(px)
-            count++
-        }
+private suspend fun captureSurfaceSample(
+    surfaceView: SurfaceView,
+    handler: Handler
+): Bitmap? = suspendCancellableCoroutine { cont ->
+    val bmp = Bitmap.createBitmap(12, 8, Bitmap.Config.ARGB_8888)
+    val requested = runCatching {
+        PixelCopy.request(
+            surfaceView,
+            bmp,
+            { result ->
+                if (!cont.isActive) {
+                    bmp.recycle()
+                    return@request
+                }
+                if (result == PixelCopy.SUCCESS) {
+                    cont.resume(bmp)
+                } else {
+                    bmp.recycle()
+                    cont.resume(null)
+                }
+            },
+            handler
+        )
+    }.isSuccess
+    if (!requested) {
+        bmp.recycle()
+        if (cont.isActive) cont.resume(null)
     }
-    if (count == 0) return Color(0xFF1A1A20)
-    val r = (rSum / count) / 255f
-    val g = (gSum / count) / 255f
-    val b = (bSum / count) / 255f
-
-    // Boost chroma/luminance gently so dark scenes still yield smooth edge illumination
-    val avg = (r + g + b) / 3f
-    val satBoost = 1.45f
-    val liftedR = ((avg + (r - avg) * satBoost) * 1.15f + 0.08f).coerceIn(0.08f, 0.92f)
-    val liftedG = ((avg + (g - avg) * satBoost) * 1.15f + 0.08f).coerceIn(0.08f, 0.92f)
-    val liftedB = ((avg + (b - avg) * satBoost) * 1.15f + 0.08f).coerceIn(0.08f, 0.92f)
-    return Color(liftedR, liftedG, liftedB, 1f)
+    cont.invokeOnCancellation {
+        // Bitmap lifecycle is owned by the PixelCopy callback above.
+    }
 }
 
 private fun formatSpeedLabel(speed: Float): String {

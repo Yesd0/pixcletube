@@ -12,6 +12,7 @@ import coil3.memory.MemoryCache
 import com.glasstube.app.data.account.AccountRepository
 import com.glasstube.app.data.account.YouTubeWebRepository
 import com.glasstube.app.data.extractor.ChannelAvatarCache
+import com.glasstube.app.data.extractor.CodecSupportHelper
 import com.glasstube.app.data.extractor.RecommendationEngine
 import com.glasstube.app.data.extractor.YoutubeRepository
 import com.glasstube.app.data.local.AppSettingsRepository
@@ -67,6 +68,7 @@ class GlassTubeApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         CrashGuard.install(this)
+        runCatching { CodecSupportHelper.initialize(this) }
         runCatching { createDownloadNotificationChannel() }
         runCatching {
             SingletonImageLoader.setSafe { ctx ->

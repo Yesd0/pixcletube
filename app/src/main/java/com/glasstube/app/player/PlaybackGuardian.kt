@@ -184,9 +184,11 @@ class PlaybackGuardian(context: Context) {
         maxHeight: Int
     ): VideoStreamOption? {
         if (options.isEmpty()) return null
-        val withinCap = options.filter { it.height in 1..maxHeight }
-            .ifEmpty { listOfNotNull(options.minByOrNull { it.height }) }
-            .ifEmpty { options }
+        // Keep Auto on SDR streams by default to save battery/data; users can pick HDR manually.
+        val preferredPool = options.filterNot { it.isHdr }.ifEmpty { options }
+        val withinCap = preferredPool.filter { it.height in 1..maxHeight }
+            .ifEmpty { listOfNotNull(preferredPool.minByOrNull { it.height }) }
+            .ifEmpty { preferredPool }
 
         return withinCap.maxByOrNull { opt ->
             val fam = codecFamily(opt)

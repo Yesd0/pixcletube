@@ -506,12 +506,25 @@ class YoutubeRepository(
             val cleanMime = mime.substringBefore(';').trim()
             val bitrate = f.optInt("bitrate", 0)
             if (cleanMime.startsWith("video/")) {
-                if (codecs.contains("av01", ignoreCase = true) || mime.contains("av01", ignoreCase = true)) {
-                    return
-                }
                 val h = f.optInt("height", 0)
                 val fps = f.optInt("fps", 30)
-                val label = f.optString("qualityLabel").ifBlank { if (h > 0) "${h}p" else "Auto" }
+                val rawLabel = f.optString("qualityLabel").ifBlank { if (h > 0) "${h}p" else "Auto" }
+                val transfer = f.optJSONObject("colorInfo")?.optString("transferCharacteristics").orEmpty()
+                val isHdr = CodecSupportHelper.isHdrStream(itag, codecs, rawLabel, transfer)
+                if (isHdr) {
+                    if (!CodecSupportHelper.canPlayHdr() || !CodecSupportHelper.hdrCodecSupported(codecs)) {
+                        return
+                    }
+                } else if (codecs.contains("av01", ignoreCase = true) || mime.contains("av01", ignoreCase = true)) {
+                    if (!CodecSupportHelper.hasHardwareAv1) {
+                        return
+                    }
+                }
+                val label = if (isHdr && !rawLabel.contains("HDR", ignoreCase = true)) {
+                    "$rawLabel HDR"
+                } else {
+                    rawLabel
+                }
                 val rawFormat = if (cleanMime.contains("webm")) "WebM" else "MP4"
                 videoRaw += VideoStreamOption(
                     id = "${itag}_${isVideoOnly}_$label",
@@ -523,7 +536,8 @@ class YoutubeRepository(
                     mimeType = cleanMime.ifBlank { "video/mp4" },
                     url = url,
                     isVideoOnly = isVideoOnly,
-                    bitrate = bitrate
+                    bitrate = bitrate,
+                    isHdr = isHdr
                 )
             } else if (cleanMime.startsWith("audio/")) {
                 val trackObj = f.optJSONObject("audioTrack")
@@ -584,6 +598,7 @@ class YoutubeRepository(
             .sortedWith(
                 compareByDescending<VideoStreamOption> { it.height }
                     .thenByDescending { it.fps }
+                    .thenByDescending { it.isHdr }
                     .thenByDescending { CodecSupportHelper.codecPriority(it.codec) }
                     .thenBy { if (preferVideoOnly) !it.isVideoOnly else it.isVideoOnly }
                     .thenByDescending { it.bitrate }
@@ -914,19 +929,46 @@ class YoutubeRepository(
             .distinctBy { it.url }
     }
 
+    suspend fun fetchHdrStreamsIfAvailable(videoUrl: String): List<VideoStreamOption> =
+        withContext(Dispatchers.IO) {
+            if (!CodecSupportHelper.canPlayHdr()) return@withContext emptyList()
+            val normalizedUrl = normalizePlayableVideoUrl(videoUrl)
+            val videoId = VideoCode.extractAnyVideoId(normalizedUrl)
+                ?: VideoCode.extractAnyVideoId(videoUrl)
+                ?: return@withContext emptyList()
+            val iosDetails = runCatching {
+                fetchVideoDetailsViaInnertube(videoId, normalizedUrl, "IOS")
+            }.getOrNull() ?: return@withContext emptyList()
+            iosDetails.videoStreams.filter { it.isHdr && it.url.isNotBlank() }
+        }
+
     private fun buildVideoOptions(
         progressive: List<VideoStream>,
         adaptive: List<VideoStream>,
         preferVideoOnly: Boolean
     ): List<VideoStreamOption> {
+        val allowHdr = CodecSupportHelper.canPlayHdr()
         val all = (adaptive + progressive)
             .filter { it.isUrl && it.content.isNotBlank() }
-            .map { stream ->
+            .mapNotNull { stream ->
                 val height = parseResolutionHeight(stream.resolution)
                 val fps = stream.fps
-                val label = buildQualityLabel(stream.resolution, fps)
+                val rawLabel = buildQualityLabel(stream.resolution, fps)
                 val rawFormat = stream.format?.name ?: "MP4"
                 val codec = stream.codec.orEmpty()
+                val isHdr = CodecSupportHelper.isHdrStream(
+                    itag = stream.itag,
+                    codecString = codec,
+                    qualityLabel = stream.resolution.orEmpty()
+                )
+                if (isHdr && (!allowHdr || !CodecSupportHelper.hdrCodecSupported(codec))) {
+                    return@mapNotNull null
+                }
+                val label = if (isHdr && !rawLabel.contains("HDR", ignoreCase = true)) {
+                    "$rawLabel HDR"
+                } else {
+                    rawLabel
+                }
                 val readableCodec = CodecSupportHelper.readableCodec(codec, rawFormat)
                 val mimeType = stream.format?.mimeType ?: "video/mp4"
                 VideoStreamOption(
@@ -939,7 +981,8 @@ class YoutubeRepository(
                     mimeType = mimeType,
                     url = stream.content,
                     isVideoOnly = stream.isVideoOnly,
-                    bitrate = stream.bitrate
+                    bitrate = stream.bitrate,
+                    isHdr = isHdr
                 )
             }
 
@@ -948,6 +991,7 @@ class YoutubeRepository(
             .sortedWith(
                 compareByDescending<VideoStreamOption> { it.height }
                     .thenByDescending { it.fps }
+                    .thenByDescending { it.isHdr }
                     .thenByDescending { CodecSupportHelper.codecPriority(it.codec) }
                     .thenBy { if (preferVideoOnly) !it.isVideoOnly else it.isVideoOnly }
                     .thenByDescending { it.bitrate }

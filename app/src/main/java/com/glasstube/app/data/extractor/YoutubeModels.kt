@@ -35,7 +35,8 @@ data class VideoStreamOption(
     val mimeType: String,
     val url: String,
     val isVideoOnly: Boolean,
-    val bitrate: Int
+    val bitrate: Int,
+    val isHdr: Boolean = false
 )
 
 data class AudioStreamOption(
