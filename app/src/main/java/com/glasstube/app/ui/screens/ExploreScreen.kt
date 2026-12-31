@@ -1,9 +1,16 @@
 package com.glasstube.app.ui.screens
 
+import android.provider.Settings
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,8 +27,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Settings
@@ -37,11 +44,26 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
@@ -61,11 +83,46 @@ import com.glasstube.app.ui.theme.MonochromeColors
 import com.glasstube.app.ui.theme.MonochromeGlassPill
 import dev.chrisbanes.haze.HazeState
 
+private val TopBarGradient = Brush.verticalGradient(
+    colors = listOf(Color(0xFF1C1C1E), Color(0xFF111113))
+)
+private val TopBarBottomBorderColor = Color(0xFF2C2C2E)
+private val TopBarChipActiveBg = Color(0xFFF5F5F7)
+private val TopBarChipActiveText = Color(0xFF000000)
+private val TopBarChipInactiveBg = Color(0xFF262628)
+private val TopBarChipInactiveText = Color(0xFFFFFFFF)
+private val TopBarShape = RoundedCornerShape(
+    topStart = 0.dp,
+    topEnd = 0.dp,
+    bottomStart = 28.dp,
+    bottomEnd = 28.dp
+)
+private val TopBarChipSpringEasing = CubicBezierEasing(0.30f, 1.25f, 0.50f, 1f)
+
+@Composable
+private fun rememberTopBarReduceMotion(): Boolean {
+    val context = LocalContext.current
+    return remember(context) {
+        runCatching {
+            Settings.Global.getFloat(
+                context.contentResolver,
+                Settings.Global.ANIMATOR_DURATION_SCALE,
+                1f
+            ) == 0f
+        }.getOrDefault(false)
+    }
+}
+
 /**
- * Home Page directly following the user's paper blueprint:
- * - Header: Left = App Name with logo pill ("PixcleTube"), Right = Search + Settings BOTH
- * - Feed filters pill row directly underneath
- * - Large clean rounded video cards (Thumbnail, channel logo, title, "Channel  ▷ 2.3M  4 days ago")
+ * Home Page with permanently pinned curved monochrome top bar matching the bottom dock:
+ * - Never hides, scrolls away, or collapses; extends cleanly behind the status bar
+ * - Gradient #1C1C1E -> #111113, bottom corner radius 28.dp, 1.dp #2C2C2E curved bottom border
+ * - 12.dp padding below category chips
+ * - Selected chip: #F5F5F7 / black text / 28.dp horizontal padding
+ * - Inactive chips: #262628 / white text / 16.dp horizontal padding
+ * - Animations match dock: 450ms cubic-bezier(0.3,1.25,0.5,1) width, 300ms color, 0.93 press scale
+ * - Scrolls selected chip smoothly into view and respects reduce-motion
+ * - Feed scrolls behind the curved bottom edge with exact measured top padding + dock bottom padding
  */
 @Composable
 fun HomeScreen(
@@ -94,6 +151,15 @@ fun HomeScreen(
     onCommentVideo: ((String) -> Unit)? = null,
     onSaveToPlaylist: ((VideoItem) -> Unit)? = null
 ) {
+    val reduceMotion = rememberTopBarReduceMotion()
+    val density = LocalDensity.current
+    var topBarHeightPx by remember { mutableIntStateOf(0) }
+    val measuredTopBarHeight = if (topBarHeightPx > 0) {
+        with(density) { topBarHeightPx.toDp() }
+    } else {
+        topContentPadding + 112.dp
+    }
+
     val shouldLoadMore by remember {
         derivedStateOf {
             val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
@@ -108,311 +174,448 @@ fun HomeScreen(
         }
     }
 
-    LazyColumn(
-        state = listState,
+    Box(
         modifier = modifier
             .fillMaxSize()
-            .background(MonochromeColors.Obsidian),
-        contentPadding = PaddingValues(top = topContentPadding, bottom = bottomContentPadding)
+            .background(MonochromeColors.Obsidian)
     ) {
-        // Blueprint Home Header: [Logo + App Name]  ......  [ Rounded Glass Box: Search | Settings ]
-        item(key = "home_blueprint_header") {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                PixcleTubeBrandLogo(
-                    iconSize = 24.dp,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(onClick = onRefresh)
-                        .padding(horizontal = 2.dp, vertical = 4.dp)
-                )
-
-                GlassActionBox(
-                    hazeState = hazeState,
-                    shape = RoundedCornerShape(14.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.height(40.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        IconButton(onClick = onOpenSearch, modifier = Modifier.size(42.dp)) {
-                            Icon(
-                                imageVector = Icons.Rounded.Search,
-                                contentDescription = "Search",
-                                tint = MonochromeColors.PureLight,
-                                modifier = Modifier.size(21.dp)
-                            )
-                        }
+        // Feed scrolls cleanly behind the curved pinned top bar and above the bottom dock
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(top = measuredTopBarHeight, bottom = bottomContentPadding)
+        ) {
+            when {
+                state.activeFilterKey == "for_you" && state.isColdStart -> {
+                    item(key = "home_cold_start") {
                         Box(
                             modifier = Modifier
-                                .width(0.8.dp)
-                                .height(18.dp)
-                                .background(Color(0x28FFFFFF))
-                        )
-                        IconButton(onClick = onOpenSettings, modifier = Modifier.size(42.dp)) {
-                            Icon(
-                                imageVector = Icons.Outlined.Settings,
-                                contentDescription = "Settings",
-                                tint = MonochromeColors.PureLight,
-                                modifier = Modifier.size(20.dp)
-                            )
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 24.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            FrostedGlassCard(modifier = Modifier.fillMaxWidth()) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(24.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Search,
+                                        contentDescription = null,
+                                        tint = MonochromeColors.PureLight,
+                                        modifier = Modifier.size(36.dp)
+                                    )
+                                    Spacer(modifier = Modifier.height(12.dp))
+                                    Text(
+                                        text = "Search to personalize your feed",
+                                        style = MaterialTheme.typography.headlineSmall,
+                                        textAlign = TextAlign.Center
+                                    )
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Text(
+                                        text = "Watch or search videos to tailor Home, or tap Trending above.",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        textAlign = TextAlign.Center
+                                    )
+                                    Spacer(modifier = Modifier.height(16.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(50))
+                                                .background(MonochromeColors.SoftIcePill)
+                                                .clickable(onClick = onOpenSearch)
+                                                .padding(horizontal = 20.dp, vertical = 10.dp)
+                                        ) {
+                                            Text(
+                                                text = "Search",
+                                                style = MaterialTheme.typography.labelLarge.copy(
+                                                    color = MonochromeColors.Obsidian
+                                                )
+                                            )
+                                        }
+                                        MonochromeGlassPill(
+                                            label = "Trending",
+                                            icon = Icons.Rounded.Whatshot,
+                                            selected = true,
+                                            onClick = { onSelectFilter("trending") }
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-            }
-        }
 
-        // Blueprint Feed Filters Row
-        item(key = "home_feed_filters") {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                HomeFilterOptions.forEach { option ->
-                    val selected = state.activeFilterKey == option.key
-                    val label = if (option.key == "for_you") "All" else option.label
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(if (selected) MonochromeColors.PureLight else MonochromeColors.Smoke)
-                            .clickable { onSelectFilter(option.key) }
-                            .padding(horizontal = 13.dp, vertical = 7.dp)
-                    ) {
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.labelLarge.copy(
-                                color = if (selected) MonochromeColors.Obsidian else MonochromeColors.PureLight,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                            ),
-                            maxLines = 1,
-                            softWrap = false
-                        )
+                state.isLoading && state.videos.isEmpty() -> {
+                    items(4, key = { "home_skeleton_$it" }) {
+                        LoadingGlassSkeleton()
                     }
                 }
-            }
-            Spacer(modifier = Modifier.height(6.dp))
-        }
 
-        when {
-            state.activeFilterKey == "for_you" && state.isColdStart -> {
-                item(key = "home_cold_start") {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 24.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        FrostedGlassCard(modifier = Modifier.fillMaxWidth()) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(24.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Search,
-                                    contentDescription = null,
-                                    tint = MonochromeColors.PureLight,
-                                    modifier = Modifier.size(36.dp)
-                                )
-                                Spacer(modifier = Modifier.height(12.dp))
-                                Text(
-                                    text = "Search to personalize your feed",
-                                    style = MaterialTheme.typography.headlineSmall,
-                                    textAlign = TextAlign.Center
-                                )
-                                Spacer(modifier = Modifier.height(8.dp))
-                                Text(
-                                    text = "Watch or search videos to tailor Home, or tap Trending above.",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    textAlign = TextAlign.Center
-                                )
-                                Spacer(modifier = Modifier.height(16.dp))
-                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                state.errorMessage != null && state.videos.isEmpty() -> {
+                    item(key = "home_error") {
+                        Box(modifier = Modifier.padding(16.dp)) {
+                            FrostedGlassCard(modifier = Modifier.fillMaxWidth()) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(24.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Text(
+                                        text = "Could not load feed",
+                                        style = MaterialTheme.typography.titleMedium
+                                    )
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Text(
+                                        text = state.errorMessage,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        textAlign = TextAlign.Center
+                                    )
+                                    Spacer(modifier = Modifier.height(16.dp))
                                     Box(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(50))
                                             .background(MonochromeColors.SoftIcePill)
-                                            .clickable(onClick = onOpenSearch)
+                                            .clickable(onClick = onRefresh)
                                             .padding(horizontal = 20.dp, vertical = 10.dp)
                                     ) {
-                                        Text(
-                                            text = "Search",
-                                            style = MaterialTheme.typography.labelLarge.copy(
-                                                color = MonochromeColors.Obsidian
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Refresh,
+                                                contentDescription = null,
+                                                tint = MonochromeColors.Obsidian,
+                                                modifier = Modifier.size(16.dp)
                                             )
-                                        )
+                                            Text(
+                                                text = "Retry",
+                                                style = MaterialTheme.typography.labelLarge.copy(
+                                                    color = MonochromeColors.Obsidian
+                                                )
+                                            )
+                                        }
                                     }
-                                    MonochromeGlassPill(
-                                        label = "Trending",
-                                        icon = Icons.Rounded.Whatshot,
-                                        selected = true,
-                                        onClick = { onSelectFilter("trending") }
-                                    )
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            state.isLoading && state.videos.isEmpty() -> {
-                items(4, key = { "home_skeleton_$it" }) {
-                    LoadingGlassSkeleton()
-                }
-            }
+                else -> {
+                    if (state.channels.isNotEmpty()) {
+                        items(state.channels, key = { "home_channel_${it.url}" }) { channel ->
+                            ChannelResultCard(
+                                channel = channel,
+                                onClick = { onChannelClick(channel.url) }
+                            )
+                        }
+                    }
 
-            state.errorMessage != null && state.videos.isEmpty() -> {
-                item(key = "home_error") {
-                    Box(modifier = Modifier.padding(16.dp)) {
-                        FrostedGlassCard(modifier = Modifier.fillMaxWidth()) {
+                    val firstChunk = state.videos.take(2)
+                    val restChunk = if (state.videos.size > 2) state.videos.drop(2) else emptyList()
+
+                    items(firstChunk, key = { "${state.activeFilterKey}_${it.url}" }) { video ->
+                        VideoFeedCard(
+                            video = video,
+                            isLiked = video.url in likedVideoUrls,
+                            onClick = { onVideoClick(video.url) },
+                            onChannelClick = { onChannelClick(video.channelUrl) },
+                            onLikeClick = onLikeVideo?.let { cb -> { cb(video.url) } },
+                            onCommentClick = onCommentVideo?.let { cb -> { cb(video.url) } },
+                            onSaveToPlaylist = onSaveToPlaylist?.let { cb -> { cb(video) } }
+                        )
+                    }
+
+                    if (shortsShelf.isNotEmpty()) {
+                        item(key = "home_shorts_shelf") {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(24.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally
+                                    .padding(top = 14.dp, bottom = 16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Text(
-                                    text = "Could not load feed",
-                                    style = MaterialTheme.typography.titleMedium
-                                )
-                                Spacer(modifier = Modifier.height(8.dp))
-                                Text(
-                                    text = state.errorMessage,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    textAlign = TextAlign.Center
-                                )
-                                Spacer(modifier = Modifier.height(16.dp))
-                                Box(
+                                Row(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(50))
-                                        .background(MonochromeColors.SoftIcePill)
-                                        .clickable(onClick = onRefresh)
-                                        .padding(horizontal = 20.dp, vertical = 10.dp)
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Refresh,
-                                            contentDescription = null,
-                                            tint = MonochromeColors.Obsidian,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                        Text(
-                                            text = "Retry",
-                                            style = MaterialTheme.typography.labelLarge.copy(
-                                                color = MonochromeColors.Obsidian
-                                            )
+                                    Text(
+                                        text = "Shorts",
+                                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
+                                    )
+                                    Text(
+                                        text = "See all",
+                                        style = MaterialTheme.typography.labelMedium.copy(color = MonochromeColors.Silver),
+                                        modifier = Modifier.clickable(onClick = onOpenShortsTab)
+                                    )
+                                }
+                                LazyRow(
+                                    contentPadding = PaddingValues(horizontal = 12.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    items(shortsShelf.take(12), key = { "home_short_${it.videoId}" }) { shortItem ->
+                                        ShortThumbnailCard(
+                                            short = shortItem,
+                                            onClick = { onShortClick(shortItem) }
                                         )
                                     }
                                 }
                             }
                         }
                     }
-                }
-            }
 
-            else -> {
-                if (state.channels.isNotEmpty()) {
-                    items(state.channels, key = { "home_channel_${it.url}" }) { channel ->
-                        ChannelResultCard(
-                            channel = channel,
-                            onClick = { onChannelClick(channel.url) }
+                    items(restChunk, key = { "${state.activeFilterKey}_${it.url}" }) { video ->
+                        VideoFeedCard(
+                            video = video,
+                            isLiked = video.url in likedVideoUrls,
+                            onClick = { onVideoClick(video.url) },
+                            onChannelClick = { onChannelClick(video.channelUrl) },
+                            onLikeClick = onLikeVideo?.let { cb -> { cb(video.url) } },
+                            onCommentClick = onCommentVideo?.let { cb -> { cb(video.url) } },
+                            onSaveToPlaylist = onSaveToPlaylist?.let { cb -> { cb(video) } }
                         )
                     }
-                }
 
-                val firstChunk = state.videos.take(2)
-                val restChunk = if (state.videos.size > 2) state.videos.drop(2) else emptyList()
-
-                items(firstChunk, key = { "${state.activeFilterKey}_${it.url}" }) { video ->
-                    VideoFeedCard(
-                        video = video,
-                        isLiked = video.url in likedVideoUrls,
-                        onClick = { onVideoClick(video.url) },
-                        onChannelClick = { onChannelClick(video.channelUrl) },
-                        onLikeClick = onLikeVideo?.let { cb -> { cb(video.url) } },
-                        onCommentClick = onCommentVideo?.let { cb -> { cb(video.url) } },
-                        onSaveToPlaylist = onSaveToPlaylist?.let { cb -> { cb(video) } }
-                    )
-                }
-
-                if (shortsShelf.isNotEmpty()) {
-                    item(key = "home_shorts_shelf") {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 14.dp, bottom = 16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Row(
+                    if (state.isLoadingMore) {
+                        item(key = "home_loading_more") {
+                            Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 14.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                                    .padding(vertical = 18.dp),
+                                contentAlignment = Alignment.Center
                             ) {
-                                Text(
-                                    text = "Shorts",
-                                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
-                                )
-                                Text(
-                                    text = "See all",
-                                    style = MaterialTheme.typography.labelMedium.copy(color = MonochromeColors.Silver),
-                                    modifier = Modifier.clickable(onClick = onOpenShortsTab)
-                                )
+                                CircularProgressIndicator(color = MonochromeColors.PureLight)
                             }
-                            LazyRow(
-                                contentPadding = PaddingValues(horizontal = 12.dp),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                items(shortsShelf.take(12), key = { "home_short_${it.videoId}" }) { shortItem ->
-                                    ShortThumbnailCard(
-                                        short = shortItem,
-                                        onClick = { onShortClick(shortItem) }
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                items(restChunk, key = { "${state.activeFilterKey}_${it.url}" }) { video ->
-                    VideoFeedCard(
-                        video = video,
-                        isLiked = video.url in likedVideoUrls,
-                        onClick = { onVideoClick(video.url) },
-                        onChannelClick = { onChannelClick(video.channelUrl) },
-                        onLikeClick = onLikeVideo?.let { cb -> { cb(video.url) } },
-                        onCommentClick = onCommentVideo?.let { cb -> { cb(video.url) } },
-                        onSaveToPlaylist = onSaveToPlaylist?.let { cb -> { cb(video) } }
-                    )
-                }
-
-                if (state.isLoadingMore) {
-                    item(key = "home_loading_more") {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 18.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            CircularProgressIndicator(color = MonochromeColors.PureLight)
                         }
                     }
                 }
             }
         }
+
+        // Permanently pinned curved monochrome top bar (never hides, scrolls away, or collapses)
+        PinnedHomeTopBar(
+            topInsetPadding = topContentPadding,
+            activeFilterKey = state.activeFilterKey,
+            reduceMotion = reduceMotion,
+            hazeState = hazeState,
+            onRefresh = onRefresh,
+            onOpenSearch = onOpenSearch,
+            onOpenSettings = onOpenSettings,
+            onSelectFilter = onSelectFilter,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .onSizeChanged { size ->
+                    if (size.height > 0 && size.height != topBarHeightPx) {
+                        topBarHeightPx = size.height
+                    }
+                }
+        )
+    }
+}
+
+@Composable
+private fun PinnedHomeTopBar(
+    topInsetPadding: Dp,
+    activeFilterKey: String,
+    reduceMotion: Boolean,
+    hazeState: HazeState?,
+    onRefresh: () -> Unit,
+    onOpenSearch: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onSelectFilter: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val chipsListState = rememberLazyListState()
+    val selectedIndex = remember(activeFilterKey) {
+        HomeFilterOptions.indexOfFirst { it.key == activeFilterKey }.coerceAtLeast(0)
+    }
+
+    LaunchedEffect(selectedIndex, reduceMotion) {
+        val info = chipsListState.layoutInfo
+        val item = info.visibleItemsInfo.firstOrNull { it.index == selectedIndex }
+        val viewportWidth = info.viewportEndOffset - info.viewportStartOffset
+        val needsScroll = item == null || item.offset < 0 || (item.offset + item.size) > viewportWidth
+        if (needsScroll) {
+            val targetIdx = if (selectedIndex > 0) selectedIndex - 1 else 0
+            if (reduceMotion) {
+                chipsListState.scrollToItem(targetIdx, 0)
+            } else {
+                chipsListState.animateScrollToItem(targetIdx, 0)
+            }
+        }
+    }
+
+    Column(
+        modifier = modifier
+            .clip(TopBarShape)
+            .background(TopBarGradient)
+            .drawWithContent {
+                drawContent()
+                val strokePx = 1.dp.toPx()
+                val half = strokePx / 2f
+                val r = 28.dp.toPx().coerceAtMost(minOf(size.width / 2f, size.height))
+                val bottomBorderPath = Path().apply {
+                    moveTo(half, size.height - r)
+                    quadraticTo(half, size.height - half, r, size.height - half)
+                    lineTo(size.width - r, size.height - half)
+                    quadraticTo(size.width - half, size.height - half, size.width - half, size.height - r)
+                }
+                drawPath(
+                    path = bottomBorderPath,
+                    color = TopBarBottomBorderColor,
+                    style = Stroke(width = strokePx)
+                )
+            }
+            .padding(top = topInsetPadding, bottom = 12.dp)
+    ) {
+        // Header Row: Logo (left) | Search + Settings box (right)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            PixcleTubeBrandLogo(
+                iconSize = 24.dp,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(onClick = onRefresh)
+                    .padding(horizontal = 2.dp, vertical = 4.dp)
+            )
+
+            GlassActionBox(
+                hazeState = hazeState,
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier.height(40.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = onOpenSearch, modifier = Modifier.size(42.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = "Search",
+                            tint = MonochromeColors.PureLight,
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .width(0.8.dp)
+                            .height(18.dp)
+                            .background(Color(0x28FFFFFF))
+                    )
+                    IconButton(onClick = onOpenSettings, modifier = Modifier.size(42.dp)) {
+                        Icon(
+                            imageVector = Icons.Outlined.Settings,
+                            contentDescription = "Settings",
+                            tint = MonochromeColors.PureLight,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Scrollable Category Chips Row (smooth width spring + color fade + auto-scroll selected into view)
+        LazyRow(
+            state = chipsListState,
+            modifier = Modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            itemsIndexed(
+                items = HomeFilterOptions,
+                key = { _, option -> "top_chip_${option.key}" }
+            ) { _, option ->
+                val isSelected = activeFilterKey == option.key
+                val label = if (option.key == "for_you") "All" else option.label
+                TopBarCategoryChip(
+                    label = label,
+                    selected = isSelected,
+                    reduceMotion = reduceMotion,
+                    onClick = { onSelectFilter(option.key) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TopBarCategoryChip(
+    label: String,
+    selected: Boolean,
+    reduceMotion: Boolean,
+    onClick: () -> Unit
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+
+    val horizontalPad by animateDpAsState(
+        targetValue = if (selected) 28.dp else 16.dp,
+        animationSpec = if (reduceMotion) {
+            snap()
+        } else {
+            tween(durationMillis = 450, easing = TopBarChipSpringEasing)
+        },
+        label = "topChipPad_$label"
+    )
+    val bgColor by animateColorAsState(
+        targetValue = if (selected) TopBarChipActiveBg else TopBarChipInactiveBg,
+        animationSpec = if (reduceMotion) snap() else tween(durationMillis = 300),
+        label = "topChipBg_$label"
+    )
+    val textColor by animateColorAsState(
+        targetValue = if (selected) TopBarChipActiveText else TopBarChipInactiveText,
+        animationSpec = if (reduceMotion) snap() else tween(durationMillis = 300),
+        label = "topChipText_$label"
+    )
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.93f else 1f,
+        animationSpec = if (reduceMotion) snap() else tween(durationMillis = 150),
+        label = "topChipScale_$label"
+    )
+
+    val chipShape = remember { RoundedCornerShape(50) }
+    Box(
+        modifier = Modifier
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(chipShape)
+            .background(bgColor)
+            .semantics(mergeDescendants = true) {
+                role = Role.Tab
+                this.selected = selected
+                contentDescription = label
+            }
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = horizontalPad.coerceAtLeast(0.dp), vertical = 8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            maxLines = 1,
+            softWrap = false,
+            style = MaterialTheme.typography.labelLarge.copy(
+                color = textColor,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+            )
+        )
     }
 }
