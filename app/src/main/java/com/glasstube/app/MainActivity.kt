@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -20,9 +21,11 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -37,6 +40,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -51,12 +56,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -89,19 +96,31 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -379,8 +398,9 @@ private fun GlassTubeRoot(
             AmbientMonochromeBackdrop()
 
             val statusTopPad = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+            val navBottomPad = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
             val hasMiniPlayer = playerState.hasActiveSession && !playerState.isExpanded
-            val bottomPad = if (hasMiniPlayer) 132.dp else 94.dp
+            val bottomPad = navBottomPad + 84.dp + (if (hasMiniPlayer) 46.dp else 0.dp)
             val activeAvatar = if (accountState.youtubeAccount.isConnected && accountState.youtubeAccount.avatarUrl.isNotBlank()) {
                 accountState.youtubeAccount.avatarUrl
             } else {
@@ -500,8 +520,8 @@ private fun GlassTubeRoot(
             !(searchState.isOpen && isImeVisible) &&
             !isFullModalOpen
         val hasMiniPlayer = playerState.hasActiveSession && !playerState.isExpanded
-        val miniPlayerExtraBottom = if (hasMiniPlayer) 42.dp else 0.dp
-        val searchBottomPadding = (if (showBottomDock) 92.dp else 0.dp) + miniPlayerExtraBottom
+        val miniPlayerExtraBottom = if (hasMiniPlayer) 46.dp else 0.dp
+        val searchBottomPadding = (if (showBottomDock) 84.dp else 0.dp) + miniPlayerExtraBottom
 
         // Search Page Overlay (feeds searchHazeState so the glass bottom bar & mini-player blur real search results)
         AnimatedVisibility(
@@ -539,23 +559,22 @@ private fun GlassTubeRoot(
             accountState.session.avatarUrl
         }
 
-        // Blueprint Floating Glass Dock ("Dock in glass") + Attached Peeking Background Video Pill ("vidio playing in bg")
+        // Fixed Bottom Monochrome Dock (full width, max 480.dp centred on wide screens, no shadow/blur)
+        val reduceMotion = rememberReduceMotion()
         AnimatedVisibility(
             visible = showBottomDock,
-            enter = slideInVertically { it } + fadeIn(tween(200)),
-            exit = slideOutVertically { it } + fadeOut(tween(170)),
+            enter = if (reduceMotion) fadeIn(snap()) else slideInVertically { it } + fadeIn(tween(200)),
+            exit = if (reduceMotion) fadeOut(snap()) else slideOutVertically { it } + fadeOut(tween(170)),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .fillMaxWidth()
         ) {
-            BlueprintFloatingGlassDock(
+            MonochromeBottomDock(
                 selectedTab = selectedTab,
                 isSearchOpen = searchState.isOpen,
                 hasMiniPlayer = hasMiniPlayer,
                 playerState = playerState,
-                hazeState = if (searchState.isOpen) searchHazeState else hazeState,
-                profileAvatarUrl = activeProfileAvatar,
+                reduceMotion = reduceMotion,
                 onSelectHome = {
                     if (selectedTab == AppTab.HOME && !searchState.isOpen && !channelState.isOpen) {
                         val atTop = homeListState.firstVisibleItemIndex == 0 &&
@@ -990,22 +1009,59 @@ private fun AccountCircleButton(
     }
 }
 
+private enum class DockIconType {
+    HOME,
+    SHORTS,
+    SUBS,
+    PROFILE
+}
+
+private val DockWidthSpringEasing = CubicBezierEasing(0.22f, 1.12f, 0.36f, 1f)
+private val DockGradient = Brush.verticalGradient(
+    colors = listOf(Color(0xFF1C1C1E), Color(0xFF111113))
+)
+private val DockTopBorderColor = Color(0xFF2C2C2E)
+private val DockInactiveColor = Color(0xFF77777D)
+private val DockActiveBackground = Color(0xFFF5F5F7)
+private val DockActiveForeground = Color(0xFF000000)
+private val DockShape = RoundedCornerShape(
+    topStart = 28.dp,
+    topEnd = 28.dp,
+    bottomStart = 0.dp,
+    bottomEnd = 0.dp
+)
+
+@Composable
+private fun rememberReduceMotion(): Boolean {
+    val context = LocalContext.current
+    return remember(context) {
+        runCatching {
+            Settings.Global.getFloat(
+                context.contentResolver,
+                Settings.Global.ANIMATOR_DURATION_SCALE,
+                1f
+            ) == 0f
+        }.getOrDefault(false)
+    }
+}
+
 /**
- * Floating rounded-rectangle Apple Liquid Glass dock (NOT fully circular pill ends!)
- * with a compact centered Liquid Glass mini-player tab perched seamlessly above it.
- *
- * Uses native `RoundedCornerShape` on both surfaces so Haze 2.2's `GlassStyle.shape(...)`
- * applies real curved Apple Liquid Glass light bending with zero inner rectangle seam.
- * Supports BOTH tapping AND sliding the mini-tab upward to expand the video player.
+ * Fixed bottom monochrome dock:
+ * - Full width on phones, max 480.dp centred on wide screens, no side/bottom gap
+ * - Top corners 28.dp, bottom corners square
+ * - Vertical gradient #1C1C1E -> #111113, 1.dp #2C2C2E top border only, no shadow/blur
+ * - 10.dp top, 12.dp sides, 10.dp bottom + system navigation bar inset inside gradient
+ * - Tabs: Home, Shorts, Subs, Profile (24.dp outline icons, 1.8.dp stroke, 56.dp high, r=30.dp, gap 4.dp)
+ * - Active: #F5F5F7 fill, #000000 icon + label (14.sp semibold, 8.dp gap), 2.1x inactive width
+ * - Width animation: 450ms slight spring; color & label fade: 300ms; pressed scale: 0.93
  */
 @Composable
-private fun BlueprintFloatingGlassDock(
+private fun MonochromeBottomDock(
     selectedTab: AppTab,
     isSearchOpen: Boolean,
     hasMiniPlayer: Boolean,
     playerState: com.glasstube.app.player.PlayerUiState,
-    hazeState: HazeState,
-    profileAvatarUrl: String,
+    reduceMotion: Boolean,
     onSelectHome: () -> Unit,
     onSelectShorts: () -> Unit,
     onSelectSubscriptions: () -> Unit,
@@ -1015,9 +1071,8 @@ private fun BlueprintFloatingGlassDock(
     onClosePlayer: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val dockShape = remember { RoundedCornerShape(18.dp) }
     val miniTabShape = remember {
-        RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 4.dp, bottomEnd = 4.dp)
+        RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 0.dp, bottomEnd = 0.dp)
     }
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
     val progress = if (playerState.durationMs > 0L) {
@@ -1028,22 +1083,35 @@ private fun BlueprintFloatingGlassDock(
         modifier = modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // Compact centered background-video-playing Liquid Glass shape on top of the dock
+        // Optional compact monochrome background-video mini-tab perched above the dock (tap or swipe up)
         AnimatedVisibility(
             visible = hasMiniPlayer,
-            enter = slideInVertically { it / 2 } + fadeIn(tween(180)),
-            exit = slideOutVertically { it / 2 } + fadeOut(tween(150))
+            enter = if (reduceMotion) fadeIn(snap()) else slideInVertically { it / 2 } + fadeIn(tween(200)),
+            exit = if (reduceMotion) fadeOut(snap()) else slideOutVertically { it / 2 } + fadeOut(tween(150)),
+            modifier = Modifier.widthIn(max = 480.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .fillMaxWidth(0.64f)
+                    .fillMaxWidth(0.68f)
                     .height(42.dp)
                     .graphicsLayer { translationY = dragOffsetY.coerceIn(-48f, 0f) }
-                    .liquidGlassOverlay(
-                        hazeState = hazeState,
-                        shape = miniTabShape,
-                        borderWidth = 0.75.dp
-                    )
+                    .clip(miniTabShape)
+                    .background(Color(0xFF1C1C1E))
+                    .drawWithContent {
+                        drawContent()
+                        val strokePx = 1.dp.toPx()
+                        val half = strokePx / 2f
+                        val r = 16.dp.toPx().coerceAtMost(minOf(size.width / 2f, size.height))
+                        val borderPath = Path().apply {
+                            moveTo(half, size.height)
+                            lineTo(half, r)
+                            quadraticTo(half, half, r, half)
+                            lineTo(size.width - r, half)
+                            quadraticTo(size.width - half, half, size.width - half, r)
+                            lineTo(size.width - half, size.height)
+                        }
+                        drawPath(borderPath, color = DockTopBorderColor, style = Stroke(width = strokePx))
+                    }
                     .pointerInput(Unit) {
                         var totalDrag = 0f
                         detectVerticalDragGestures(
@@ -1070,9 +1138,12 @@ private fun BlueprintFloatingGlassDock(
                             }
                         )
                     }
+                    .semantics {
+                        role = Role.Button
+                        contentDescription = "Expand playing video: ${playerState.displayTitle}"
+                    }
                     .clickable(enabled = hasMiniPlayer, onClick = onExpandPlayer)
             ) {
-                // Subtle centered swipe-up pill handle
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
@@ -1080,7 +1151,7 @@ private fun BlueprintFloatingGlassDock(
                         .width(24.dp)
                         .height(2.5.dp)
                         .clip(RoundedCornerShape(50))
-                        .background(Color(0x66FFFFFF))
+                        .background(DockInactiveColor)
                 )
 
                 Row(
@@ -1094,8 +1165,8 @@ private fun BlueprintFloatingGlassDock(
                         modifier = Modifier
                             .width(30.dp)
                             .aspectRatio(16f / 9f)
-                            .clip(RoundedCornerShape(5.dp))
-                            .background(Color(0xFF1A1A20)),
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(Color(0xFF111113)),
                         contentAlignment = Alignment.Center
                     ) {
                         val thumb = playerState.displayThumbnail.ifBlank { playerState.displayChannelAvatar }
@@ -1110,7 +1181,7 @@ private fun BlueprintFloatingGlassDock(
                             Icon(
                                 imageVector = Icons.Rounded.PlayArrow,
                                 contentDescription = null,
-                                tint = Color.White,
+                                tint = DockActiveBackground,
                                 modifier = Modifier.size(12.dp)
                             )
                         }
@@ -1121,7 +1192,7 @@ private fun BlueprintFloatingGlassDock(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         style = MaterialTheme.typography.labelSmall.copy(
-                            color = Color.White,
+                            color = DockActiveBackground,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold
                         ),
@@ -1130,9 +1201,9 @@ private fun BlueprintFloatingGlassDock(
 
                     if (playerState.isBuffering || playerState.isLoadingStream) {
                         CircularProgressIndicator(
-                            modifier = Modifier.size(15.dp),
+                            modifier = Modifier.size(14.dp),
                             strokeWidth = 1.6.dp,
-                            color = MonochromeColors.LiveAccent
+                            color = DockActiveBackground
                         )
                     } else {
                         Box(
@@ -1145,7 +1216,7 @@ private fun BlueprintFloatingGlassDock(
                             Icon(
                                 imageVector = if (playerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                                 contentDescription = if (playerState.isPlaying) "Pause" else "Play",
-                                tint = Color.White,
+                                tint = DockActiveBackground,
                                 modifier = Modifier.size(17.dp)
                             )
                         }
@@ -1161,156 +1232,267 @@ private fun BlueprintFloatingGlassDock(
                         Icon(
                             imageVector = Icons.Rounded.Close,
                             contentDescription = "Close video",
-                            tint = Color(0xCCFFFFFF),
+                            tint = DockInactiveColor,
                             modifier = Modifier.size(14.dp)
                         )
                     }
                 }
 
-                // Subtle red progress hairline along the bottom edge of the mini-tab
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .fillMaxWidth(0.90f)
+                        .fillMaxWidth()
                         .height(2.dp)
-                        .clip(RoundedCornerShape(50))
-                        .background(Color(0x33FFFFFF))
+                        .background(DockTopBorderColor)
                 ) {
                     Box(
                         modifier = Modifier
                             .fillMaxHeight()
                             .fillMaxWidth(progress)
-                            .background(MonochromeColors.LiveAccent)
+                            .background(DockActiveBackground)
                     )
                 }
             }
         }
 
-        // Main rounded-rectangle Apple Liquid Glass Dock Row: Home | Shorts | Subs | Profile
-        Row(
+        // Fixed monochrome dock container (max 480.dp centred on wide screens, no shadow/blur)
+        Box(
             modifier = Modifier
+                .widthIn(max = 480.dp)
                 .fillMaxWidth()
-                .height(62.dp)
-                .liquidGlassOverlay(
-                    hazeState = hazeState,
-                    shape = dockShape,
-                    borderWidth = 0.8.dp
-                )
-                .padding(horizontal = 10.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            BlueprintDockTab(
-                label = "Home",
-                icon = if (selectedTab == AppTab.HOME && !isSearchOpen) Icons.Rounded.Home else Icons.Outlined.Home,
-                selected = selectedTab == AppTab.HOME && !isSearchOpen,
-                onClick = onSelectHome,
-                modifier = Modifier.weight(1f)
-            )
-            BlueprintDockTab(
-                label = "Shorts",
-                icon = if (selectedTab == AppTab.SHORTS && !isSearchOpen) Icons.Rounded.PlayCircle else Icons.Rounded.PlayArrow,
-                selected = selectedTab == AppTab.SHORTS && !isSearchOpen,
-                onClick = onSelectShorts,
-                modifier = Modifier.weight(1f)
-            )
-            BlueprintDockTab(
-                label = "Subs",
-                icon = if (selectedTab == AppTab.SUBSCRIPTIONS && !isSearchOpen) Icons.Rounded.Subscriptions else Icons.Outlined.PeopleOutline,
-                selected = selectedTab == AppTab.SUBSCRIPTIONS && !isSearchOpen,
-                onClick = onSelectSubscriptions,
-                modifier = Modifier.weight(1f)
-            )
-            // Profile tab renders circular user avatar when available (matching Photo 12.09.13.jpg)
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(20.dp))
-                    .clickable(onClick = onSelectProfile)
-                    .padding(vertical = 6.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                val isProfileSelected = selectedTab == AppTab.LIBRARY && !isSearchOpen
-                Box(
-                    modifier = Modifier
-                        .size(25.dp)
-                        .clip(CircleShape)
-                        .background(MonochromeColors.Smoke)
-                        .border(
-                            width = if (isProfileSelected) 1.6.dp else 0.8.dp,
-                            color = if (isProfileSelected) Color.White else MonochromeColors.Silver,
-                            shape = CircleShape
-                        ),
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (profileAvatarUrl.isNotBlank()) {
-                        AsyncImage(
-                            model = profileAvatarUrl,
-                            contentDescription = "Profile",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Rounded.Person,
-                            contentDescription = "Profile",
-                            tint = if (isProfileSelected) Color.White else MonochromeColors.Silver,
-                            modifier = Modifier.size(16.dp)
-                        )
+                .clip(DockShape)
+                .background(DockGradient)
+                .drawWithContent {
+                    drawContent()
+                    val strokePx = 1.dp.toPx()
+                    val half = strokePx / 2f
+                    val r = 28.dp.toPx().coerceAtMost(minOf(size.width / 2f, size.height))
+                    val topBorderPath = Path().apply {
+                        moveTo(half, r)
+                        quadraticTo(half, half, r, half)
+                        lineTo(size.width - r, half)
+                        quadraticTo(size.width - half, half, size.width - half, r)
                     }
-                }
-                Text(
-                    text = "Profile",
-                    maxLines = 1,
-                    softWrap = false,
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontSize = 10.sp,
-                        color = if (isProfileSelected) Color.White else MonochromeColors.Silver,
-                        fontWeight = if (isProfileSelected) FontWeight.Bold else FontWeight.Medium
+                    drawPath(
+                        path = topBorderPath,
+                        color = DockTopBorderColor,
+                        style = Stroke(width = strokePx)
                     )
+                }
+                .navigationBarsPadding()
+                .padding(start = 12.dp, top = 10.dp, end = 12.dp, bottom = 10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val tabs = listOf(
+                    Triple("Home", DockIconType.HOME, selectedTab == AppTab.HOME && !isSearchOpen) to onSelectHome,
+                    Triple("Shorts", DockIconType.SHORTS, selectedTab == AppTab.SHORTS && !isSearchOpen) to onSelectShorts,
+                    Triple("Subs", DockIconType.SUBS, selectedTab == AppTab.SUBSCRIPTIONS && !isSearchOpen) to onSelectSubscriptions,
+                    Triple("Profile", DockIconType.PROFILE, selectedTab == AppTab.LIBRARY && !isSearchOpen) to onSelectProfile
                 )
+                tabs.forEach { (meta, onClick) ->
+                    val (label, iconType, isSelected) = meta
+                    val animatedWeight by animateFloatAsState(
+                        targetValue = if (isSelected) 2.1f else 1f,
+                        animationSpec = if (reduceMotion) {
+                            snap()
+                        } else {
+                            tween(durationMillis = 450, easing = DockWidthSpringEasing)
+                        },
+                        label = "dockWeight_$label"
+                    )
+                    MonochromeDockTab(
+                        label = label,
+                        iconType = iconType,
+                        selected = isSelected,
+                        reduceMotion = reduceMotion,
+                        onClick = onClick,
+                        modifier = Modifier.weight(animatedWeight)
+                    )
+                }
             }
         }
     }
 }
 
 @Composable
-private fun BlueprintDockTab(
+private fun MonochromeDockTab(
     label: String,
-    icon: ImageVector,
+    iconType: DockIconType,
     selected: Boolean,
+    reduceMotion: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val tint by animateColorAsState(
-        targetValue = if (selected) Color.White else MonochromeColors.Silver,
-        animationSpec = tween(180),
-        label = "dockTint"
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+
+    val bgColor by animateColorAsState(
+        targetValue = if (selected) DockActiveBackground else Color.Transparent,
+        animationSpec = if (reduceMotion) snap() else tween(durationMillis = 300),
+        label = "dockBg_$label"
     )
-    Column(
+    val contentColor by animateColorAsState(
+        targetValue = if (selected) DockActiveForeground else DockInactiveColor,
+        animationSpec = if (reduceMotion) snap() else tween(durationMillis = 300),
+        label = "dockContent_$label"
+    )
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.93f else 1f,
+        animationSpec = if (reduceMotion) snap() else tween(durationMillis = 120),
+        label = "dockScale_$label"
+    )
+
+    val tabShape = remember { RoundedCornerShape(30.dp) }
+    Box(
         modifier = modifier
-            .clip(RoundedCornerShape(20.dp))
-            .clickable(onClick = onClick)
-            .padding(vertical = 6.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(2.dp)
+            .height(56.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(tabShape)
+            .background(bgColor)
+            .semantics(mergeDescendants = true) {
+                role = Role.Tab
+                this.selected = selected
+                contentDescription = label
+            }
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
+            ),
+        contentAlignment = Alignment.Center
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = tint,
-            modifier = Modifier.size(23.dp)
-        )
-        Text(
-            text = label,
-            maxLines = 1,
-            softWrap = false,
-            style = MaterialTheme.typography.labelSmall.copy(
-                fontSize = 10.sp,
-                color = tint,
-                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+            modifier = Modifier.padding(horizontal = if (selected) 12.dp else 0.dp)
+        ) {
+            DockOutlineIcon(
+                iconType = iconType,
+                color = contentColor
             )
-        )
+            AnimatedVisibility(
+                visible = selected,
+                enter = if (reduceMotion) fadeIn(snap()) else fadeIn(tween(durationMillis = 300)),
+                exit = if (reduceMotion) fadeOut(snap()) else fadeOut(tween(durationMillis = 300))
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = label,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Clip,
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = contentColor
+                        )
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DockOutlineIcon(
+    iconType: DockIconType,
+    color: Color
+) {
+    Canvas(modifier = Modifier.size(24.dp)) {
+        val strokePx = 1.8.dp.toPx()
+        val s = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val w = size.width
+        val h = size.height
+
+        when (iconType) {
+            DockIconType.HOME -> {
+                val house = Path().apply {
+                    moveTo(w * 0.14f, h * 0.44f)
+                    lineTo(w * 0.50f, h * 0.14f)
+                    lineTo(w * 0.86f, h * 0.44f)
+                    lineTo(w * 0.86f, h * 0.84f)
+                    quadraticTo(w * 0.86f, h * 0.89f, w * 0.80f, h * 0.89f)
+                    lineTo(w * 0.62f, h * 0.89f)
+                    lineTo(w * 0.62f, h * 0.62f)
+                    lineTo(w * 0.38f, h * 0.62f)
+                    lineTo(w * 0.38f, h * 0.89f)
+                    lineTo(w * 0.20f, h * 0.89f)
+                    quadraticTo(w * 0.14f, h * 0.89f, w * 0.14f, h * 0.84f)
+                    close()
+                }
+                drawPath(house, color = color, style = s)
+            }
+
+            DockIconType.SHORTS -> {
+                val bolt = Path().apply {
+                    moveTo(w * 0.60f, h * 0.14f)
+                    lineTo(w * 0.26f, h * 0.34f)
+                    quadraticTo(w * 0.18f, h * 0.40f, w * 0.24f, h * 0.48f)
+                    lineTo(w * 0.36f, h * 0.54f)
+                    lineTo(w * 0.24f, h * 0.62f)
+                    quadraticTo(w * 0.18f, h * 0.72f, w * 0.28f, h * 0.78f)
+                    lineTo(w * 0.42f, h * 0.86f)
+                    quadraticTo(w * 0.48f, h * 0.89f, w * 0.54f, h * 0.84f)
+                    lineTo(w * 0.76f, h * 0.68f)
+                    quadraticTo(w * 0.84f, h * 0.60f, w * 0.76f, h * 0.52f)
+                    lineTo(w * 0.64f, h * 0.46f)
+                    lineTo(w * 0.76f, h * 0.38f)
+                    quadraticTo(w * 0.82f, h * 0.28f, w * 0.72f, h * 0.20f)
+                    lineTo(w * 0.66f, h * 0.16f)
+                    quadraticTo(w * 0.63f, h * 0.13f, w * 0.60f, h * 0.14f)
+                    close()
+                }
+                drawPath(bolt, color = color, style = s)
+                val play = Path().apply {
+                    moveTo(w * 0.44f, h * 0.41f)
+                    lineTo(w * 0.44f, h * 0.59f)
+                    lineTo(w * 0.59f, h * 0.50f)
+                    close()
+                }
+                drawPath(play, color = color, style = s)
+            }
+
+            DockIconType.SUBS -> {
+                drawLine(color, Offset(w * 0.28f, h * 0.17f), Offset(w * 0.72f, h * 0.17f), strokeWidth = strokePx, cap = StrokeCap.Round)
+                drawLine(color, Offset(w * 0.20f, h * 0.30f), Offset(w * 0.80f, h * 0.30f), strokeWidth = strokePx, cap = StrokeCap.Round)
+                drawRoundRect(
+                    color = color,
+                    topLeft = Offset(w * 0.12f, h * 0.42f),
+                    size = Size(w * 0.76f, h * 0.44f),
+                    cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx()),
+                    style = s
+                )
+                val play = Path().apply {
+                    moveTo(w * 0.43f, h * 0.55f)
+                    lineTo(w * 0.43f, h * 0.73f)
+                    lineTo(w * 0.59f, h * 0.64f)
+                    close()
+                }
+                drawPath(play, color = color, style = s)
+            }
+
+            DockIconType.PROFILE -> {
+                drawCircle(
+                    color = color,
+                    radius = w * 0.17f,
+                    center = Offset(w * 0.50f, h * 0.33f),
+                    style = s
+                )
+                val shoulders = Path().apply {
+                    moveTo(w * 0.18f, h * 0.84f)
+                    quadraticTo(w * 0.18f, h * 0.59f, w * 0.50f, h * 0.59f)
+                    quadraticTo(w * 0.82f, h * 0.59f, w * 0.82f, h * 0.84f)
+                }
+                drawPath(shoulders, color = color, style = s)
+            }
+        }
     }
 }
