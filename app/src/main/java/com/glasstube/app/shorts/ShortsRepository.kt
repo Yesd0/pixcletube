@@ -37,6 +37,8 @@ import org.schabi.newpipe.extractor.channel.tabs.ChannelTabs
 import org.schabi.newpipe.extractor.search.SearchInfo
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
+import java.util.Collections
+import java.util.LinkedHashMap
 import java.util.concurrent.ConcurrentHashMap
 
 data class ShortItem(
@@ -82,7 +84,13 @@ class ShortsRepository(
     private val appContext = context.applicationContext
     private val seenPrefs = appContext.getSharedPreferences(PREFS_SEEN_SHORTS, Context.MODE_PRIVATE)
     private val client = HttpClientProvider.sharedClient
-    private val streamCache = ConcurrentHashMap<String, ShortStreamSource>()
+    private val streamCache: MutableMap<String, ShortStreamSource> = Collections.synchronizedMap(
+        object : LinkedHashMap<String, ShortStreamSource>(32, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ShortStreamSource>?): Boolean {
+                return size > 40
+            }
+        }
+    )
     private val inFlightResolutions = ConcurrentHashMap<String, CompletableDeferred<Result<ShortStreamSource>>>()
     private val resolverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile
@@ -431,6 +439,10 @@ class ShortsRepository(
 
     fun invalidateCachedStream(videoId: String) {
         streamCache.remove(videoId)
+    }
+
+    fun clearStreamCache() {
+        streamCache.clear()
     }
 
     fun pickAutoQualityOption(options: List<VideoStreamOption>): VideoStreamOption? {

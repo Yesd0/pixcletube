@@ -37,6 +37,10 @@ object ThumbnailResolutionCache {
             resolved[videoUrl] = winningUrl
         }
     }
+
+    fun clear() {
+        resolved.clear()
+    }
 }
 
 /**

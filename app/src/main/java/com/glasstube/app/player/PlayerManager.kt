@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
+import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
@@ -20,7 +21,6 @@ import com.glasstube.app.data.local.DownloadEntity
 import com.glasstube.app.data.local.WatchHistoryDao
 import com.glasstube.app.data.local.WatchHistoryEntity
 import com.google.common.util.concurrent.ListenableFuture
-import com.google.common.util.concurrent.MoreExecutors
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -521,19 +521,60 @@ class PlayerManager(
         }
     }
 
+    private var isConnectingController: Boolean = false
+    private val controllerListener = object : MediaController.Listener {
+        override fun onDisconnected(controller: MediaController) {
+            if (_controllerFlow.value === controller) {
+                runCatching { controller.removeListener(playerListener) }
+                _controllerFlow.value = null
+            }
+            controllerFuture = null
+            isConnectingController = false
+            progressTickerJob?.cancel()
+            stallWatchdogJob?.cancel()
+            _uiState.update { it.copy(isPlaying = false, isBuffering = false) }
+        }
+    }
+
+    fun ensureConnected() {
+        val current = _controllerFlow.value
+        if (current != null && current.isConnected) return
+        if (current != null && !current.isConnected) {
+            runCatching { current.removeListener(playerListener) }
+            _controllerFlow.value = null
+        }
+        if (isConnectingController) return
+        connectController()
+    }
+
     private fun connectController() {
+        isConnectingController = true
+        val oldFuture = controllerFuture
+        if (oldFuture != null && !oldFuture.isDone) {
+            return
+        }
         val token = SessionToken(appContext, ComponentName(appContext, PlaybackService::class.java))
-        val future = MediaController.Builder(appContext, token).buildAsync()
+        val future = MediaController.Builder(appContext, token)
+            .setListener(controllerListener)
+            .buildAsync()
         controllerFuture = future
         future.addListener({
-            val controller = runCatching { future.get() }.getOrNull() ?: return@addListener
+            isConnectingController = false
+            val controller = runCatching { future.get() }.getOrNull()
+            if (controller == null || !controller.isConnected) {
+                controllerFuture = null
+                return@addListener
+            }
+            _controllerFlow.value?.takeIf { it !== controller }?.let { prev ->
+                runCatching { prev.removeListener(playerListener) }
+            }
             controller.addListener(playerListener)
             _controllerFlow.value = controller
             pendingMediaItem?.let { (item, startPos) ->
                 pendingMediaItem = null
                 startMediaItem(controller, item, startPos)
             }
-        }, MoreExecutors.directExecutor())
+        }, ContextCompat.getMainExecutor(appContext))
     }
 
     fun playVideo(
@@ -1036,18 +1077,27 @@ class PlayerManager(
 
     private fun enqueueInController(item: MediaItem, startPositionMs: Long) {
         val controller = _controllerFlow.value
-        if (controller == null) {
+        if (controller == null || !controller.isConnected) {
             pendingMediaItem = item to startPositionMs
+            ensureConnected()
             return
         }
         startMediaItem(controller, item, startPositionMs)
     }
 
     private fun startMediaItem(controller: MediaController, item: MediaItem, startPositionMs: Long) {
-        controller.setMediaItem(item, startPositionMs)
-        controller.setPlaybackSpeed(_uiState.value.playbackSpeed)
-        controller.prepare()
-        controller.play()
+        runCatching {
+            controller.setMediaItem(item, startPositionMs)
+            controller.setPlaybackSpeed(_uiState.value.playbackSpeed)
+            controller.prepare()
+            controller.play()
+        }.onFailure {
+            pendingMediaItem = item to startPositionMs
+            _controllerFlow.value = null
+            controllerFuture = null
+            isConnectingController = false
+            ensureConnected()
+        }
     }
 
     private fun startProgressTicker() {

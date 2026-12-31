@@ -350,6 +350,7 @@ fun SearchScreen(
                     contentPadding = PaddingValues(top = measuredHeaderHeight, bottom = 24.dp + extraBottomPadding)
                 ) {
                     if (isExactCodeResult && !state.activeQuery.isNullOrBlank()) {
+                        val matchedVideo = state.videos.firstOrNull()
                         item(key = "exact_code_banner") {
                             Row(
                                 modifier = Modifier
@@ -360,20 +361,40 @@ fun SearchScreen(
                                     .border(0.8.dp, Color(0xFF2C2C32), RoundedCornerShape(14.dp))
                                     .padding(horizontal = 12.dp, vertical = 9.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Tag,
-                                    contentDescription = null,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Text(
-                                    text = "Exact video match for ${state.activeQuery}",
-                                    style = MaterialTheme.typography.labelLarge.copy(color = Color.White),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Tag,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = "Exact match: ${state.activeQuery}",
+                                        style = MaterialTheme.typography.labelLarge.copy(color = Color.White),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (matchedVideo != null) {
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "Play",
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            color = Color.Black
+                                        ),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(50))
+                                            .background(Color(0xFFF5F5F7))
+                                            .clickable { onVideoClick(matchedVideo.url) }
+                                            .padding(horizontal = 14.dp, vertical = 6.dp)
+                                    )
+                                }
                             }
                         }
                     }

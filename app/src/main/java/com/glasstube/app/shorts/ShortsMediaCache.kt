@@ -27,10 +27,10 @@ import java.util.concurrent.ConcurrentHashMap
  */
 @OptIn(UnstableApi::class)
 object ShortsMediaCache {
-    private const val MAX_CACHE_BYTES = 120L * 1024L * 1024L
-    const val PREFETCH_VIDEO_BYTES = 1_024_000L
-    const val PREFETCH_AUDIO_BYTES = 256_000L
-    private const val MAX_TRACKED_KEYS = 240
+    private const val MAX_CACHE_BYTES = 36L * 1024L * 1024L
+    const val PREFETCH_VIDEO_BYTES = 512_000L
+    const val PREFETCH_AUDIO_BYTES = 128_000L
+    private const val MAX_TRACKED_KEYS = 80
 
     @Volatile
     private var cache: SimpleCache? = null
@@ -43,6 +43,16 @@ object ShortsMediaCache {
                 LeastRecentlyUsedCacheEvictor(MAX_CACHE_BYTES),
                 StandaloneDatabaseProvider(context.applicationContext)
             ).also { cache = it }
+        }
+    }
+
+    fun clearCache(context: Context) {
+        prefetchedKeys.clear()
+        val active = cache ?: return
+        runCatching {
+            active.keys.toList().forEach { key ->
+                active.removeResource(key)
+            }
         }
     }
 

@@ -457,7 +457,12 @@ fun ShortsScreen(
                             scope.launch {
                                 shortsRepository.resolveShortStream(upcoming.videoId, preferredAudioCode)
                                     .getOrNull()
-                                    ?.let { resolvedCache[upcoming.videoId] = it }
+                                    ?.let {
+                                        if (resolvedCache.size >= 20) {
+                                            resolvedCache.keys.firstOrNull { k -> k != current.videoId }?.let(resolvedCache::remove)
+                                        }
+                                        resolvedCache[upcoming.videoId] = it
+                                    }
                             }
                         }
                     }

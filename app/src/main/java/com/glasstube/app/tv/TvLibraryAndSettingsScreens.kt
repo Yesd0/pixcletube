@@ -363,6 +363,7 @@ fun TvSettingsScreen(
     onSelectSkipSeconds: (Int) -> Unit,
     onToggleStartAudioOnly: (Boolean) -> Unit,
     onToggleAmbientMode: (Boolean) -> Unit,
+    onClearCache: () -> Unit = {},
     onClearHistory: () -> Unit,
     onClearSearchHistory: () -> Unit,
     onClose: () -> Unit,
@@ -548,6 +549,11 @@ fun TvSettingsScreen(
                             Text("PixcleTube TV • Crafted by Aditya / Om", style = MaterialTheme.typography.labelSmall)
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            TvPillButton(
+                                label = "Clear Cache Only",
+                                icon = Icons.Rounded.DeleteOutline,
+                                onClick = onClearCache
+                            )
                             TvPillButton(
                                 label = "Clear Watch History",
                                 icon = Icons.Rounded.DeleteOutline,

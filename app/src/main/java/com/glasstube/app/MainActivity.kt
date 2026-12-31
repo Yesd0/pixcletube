@@ -189,6 +189,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         requestNotificationPermissionIfNeeded()
+        viewModel.playerManager.ensureConnected()
         handleIncomingVideoIntent(intent)
 
         setContent {
@@ -295,6 +296,7 @@ private fun GlassTubeRoot(
 ) {
     val selectedTab by viewModel.selectedTab.collectAsState()
     val appSettings by viewModel.appSettings.collectAsState()
+    val cacheSizeBytes by viewModel.cacheSizeBytes.collectAsState()
     val homeState by viewModel.homeState.collectAsState()
     val shortsState by viewModel.shortsState.collectAsState()
     val shortCommentsUrl by viewModel.shortCommentsVideoUrl.collectAsState()
@@ -728,6 +730,7 @@ private fun GlassTubeRoot(
         ) {
             SettingsScreen(
                 state = appSettings,
+                cacheSizeBytes = cacheSizeBytes,
                 onSelectAppIcon = viewModel::selectAppIcon,
                 onUploadCustomIcon = viewModel::uploadCustomAppIcon,
                 onClearCustomIcon = viewModel::clearCustomAppIcon,
@@ -740,6 +743,7 @@ private fun GlassTubeRoot(
                 onToggleAutoPip = viewModel::setAutoPip,
                 onToggleStartAudioOnly = viewModel::setStartAudioOnly,
                 onToggleAmbientMode = viewModel::setAmbientModeEnabled,
+                onClearCache = viewModel::clearAppCache,
                 onClearHistory = viewModel::clearHistory,
                 onClearSearchHistory = viewModel::clearSearchHistory,
                 onClose = viewModel::closeSettings,

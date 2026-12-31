@@ -71,6 +71,7 @@ import com.glasstube.app.ui.theme.AmbientMonochromeBackdrop
 import com.glasstube.app.ui.theme.FrostedGlassCard
 import com.glasstube.app.ui.theme.MonochromeColors
 import com.glasstube.app.ui.theme.MonochromeGlassPill
+import com.glasstube.app.util.Formatters
 
 /**
  * Clean, categorized mobile Settings screen containing only active controls:
@@ -79,6 +80,7 @@ import com.glasstube.app.ui.theme.MonochromeGlassPill
 @Composable
 fun SettingsScreen(
     state: AppSettingsState,
+    cacheSizeBytes: Long = 0L,
     onSelectAppIcon: (AppIconOption) -> Unit,
     onUploadCustomIcon: (Uri) -> Unit = {},
     onClearCustomIcon: () -> Unit = {},
@@ -91,6 +93,7 @@ fun SettingsScreen(
     onToggleAutoPip: (Boolean) -> Unit,
     onToggleStartAudioOnly: (Boolean) -> Unit,
     onToggleAmbientMode: (Boolean) -> Unit = {},
+    onClearCache: () -> Unit = {},
     onClearHistory: () -> Unit,
     onClearSearchHistory: () -> Unit,
     onClose: () -> Unit,
@@ -390,9 +393,25 @@ fun SettingsScreen(
                 // 5. Data & Privacy
                 SettingsSection(
                     icon = Icons.Rounded.Storage,
-                    title = "Data & History",
-                    subtitle = "Local watch and search history stored only on device"
+                    title = "Cache, Data & History",
+                    subtitle = "Safe cache cleanup keeps your account, login, history & playlists intact"
                 ) {
+                    SettingsLabeledValue(
+                        label = "Temporary App Cache",
+                        valueText = Formatters.formatBytes(cacheSizeBytes)
+                    )
+                    MonochromeGlassPill(
+                        label = "Clear Cache Only (${Formatters.formatBytes(cacheSizeBytes)})",
+                        icon = Icons.Rounded.DeleteOutline,
+                        selected = cacheSizeBytes > 0L,
+                        onClick = onClearCache
+                    )
+                    Text(
+                        text = "Tip: Use this button instead of Android's Clear Storage/Data button so your account, YouTube login, history, playlists, and downloads stay safe.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MonochromeColors.Silver
+                    )
+                    HorizontalDivider(thickness = 0.6.dp, color = MonochromeColors.SpecularDim)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()

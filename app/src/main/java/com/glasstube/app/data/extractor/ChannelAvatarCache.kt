@@ -38,6 +38,10 @@ object ChannelAvatarCache {
         return if (key.isBlank()) "" else cache[key].orEmpty()
     }
 
+    fun clear() {
+        cache.clear()
+    }
+
     suspend fun resolve(channelUrl: String): String {
         val key = normalizeKey(channelUrl)
         if (key.isBlank()) return ""

@@ -30,6 +30,7 @@ import com.glasstube.app.data.local.AppIconOption
 import com.glasstube.app.data.local.AppSettingsState
 import com.glasstube.app.data.local.DownloadEntity
 import com.glasstube.app.data.local.PlaylistEntity
+import com.glasstube.app.util.AppCacheManager
 import com.glasstube.app.util.VideoCode
 import com.glasstube.app.data.local.PlaylistItemEntity
 import com.glasstube.app.data.local.SearchHistoryEntity
@@ -259,6 +260,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isCreatePlaylistOpen = MutableStateFlow(false)
     private var homeContinuationRound = 0
     val isCreatePlaylistOpen: StateFlow<Boolean> = _isCreatePlaylistOpen.asStateFlow()
+
+    private val _cacheSizeBytes = MutableStateFlow(0L)
+    val cacheSizeBytes: StateFlow<Long> = _cacheSizeBytes.asStateFlow()
 
     val subscriptions: StateFlow<List<SubscriptionEntity>> = database.subscriptionDao()
         .observeAll()
@@ -527,8 +531,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // --- App Settings ---
-    fun openSettings() { _isSettingsOpen.value = true }
+    fun openSettings() {
+        _isSettingsOpen.value = true
+        refreshCacheSize()
+    }
     fun closeSettings() { _isSettingsOpen.value = false }
+    fun refreshCacheSize() {
+        viewModelScope.launch {
+            _cacheSizeBytes.value = AppCacheManager.calculateCacheSizeBytes(getApplication())
+        }
+    }
+    fun clearAppCache() {
+        viewModelScope.launch {
+            val remaining = AppCacheManager.clearTemporaryCache(getApplication())
+            _cacheSizeBytes.value = remaining
+            showFeedback("Temporary cache cleared • Account & history kept safe")
+        }
+    }
     fun selectAppIcon(option: AppIconOption) = settingsRepository.selectAppIcon(option)
     fun uploadCustomAppIcon(uri: Uri) {
         viewModelScope.launch {
@@ -1341,7 +1360,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         suggestionsJob?.cancel()
         val trimmed = query.trim()
-        if (trimmed.isEmpty()) {
+        if (trimmed.isEmpty() || VideoCode.isValidCode(trimmed)) {
             _searchState.update { it.copy(suggestions = emptyList()) }
             return
         }

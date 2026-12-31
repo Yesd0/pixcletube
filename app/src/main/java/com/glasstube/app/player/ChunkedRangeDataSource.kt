@@ -281,7 +281,9 @@ class ChunkedRangeDataSource(
     }
 
     companion object {
-        const val CHUNK_SIZE_BYTES = 4L * 1024L * 1024L
-        private val prefetchExecutor = Executors.newCachedThreadPool()
+        const val CHUNK_SIZE_BYTES = 2L * 1024L * 1024L
+        private val prefetchExecutor = Executors.newFixedThreadPool(2) { runnable ->
+            Thread(runnable, "pixcle-prefetch").apply { isDaemon = true }
+        }
     }
 }

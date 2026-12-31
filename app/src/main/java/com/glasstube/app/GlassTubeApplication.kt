@@ -3,8 +3,15 @@ package com.glasstube.app
 import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.ComponentCallbacks2
+import android.content.Context
+import coil3.ImageLoader
+import coil3.SingletonImageLoader
+import coil3.disk.DiskCache
+import coil3.memory.MemoryCache
 import com.glasstube.app.data.account.AccountRepository
 import com.glasstube.app.data.account.YouTubeWebRepository
+import com.glasstube.app.data.extractor.ChannelAvatarCache
 import com.glasstube.app.data.extractor.RecommendationEngine
 import com.glasstube.app.data.extractor.YoutubeRepository
 import com.glasstube.app.data.local.AppSettingsRepository
@@ -13,12 +20,23 @@ import com.glasstube.app.download.DownloadCoordinator
 import com.glasstube.app.player.PlaybackGuardian
 import com.glasstube.app.player.PlayerManager
 import com.glasstube.app.shorts.ShortsRepository
+import com.glasstube.app.ui.components.ThumbnailResolutionCache
+import com.glasstube.app.util.AppCacheManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import okio.Path.Companion.toOkioPath
+import java.io.File
 
 /**
  * Application container providing shared database, YouTube extractor repository,
- * local AccountRepository, AppSettingsRepository, Media3 PlayerManager, and DownloadCoordinator.
+ * local AccountRepository, AppSettingsRepository, Media3 PlayerManager, DownloadCoordinator,
+ * and a tightly capped Coil ImageLoader to keep disk and RAM cache lean.
  */
-class GlassTubeApplication : Application() {
+class GlassTubeApplication : Application(), SingletonImageLoader.Factory {
+
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     lateinit var database: GlassTubeDatabase
         private set
@@ -67,6 +85,37 @@ class GlassTubeApplication : Application() {
             context = this,
             downloadDao = database.downloadDao()
         )
+        appScope.launch {
+            AppCacheManager.removeOrphanedLegacyCaches(this@GlassTubeApplication)
+        }
+    }
+
+    override fun newImageLoader(context: Context): ImageLoader {
+        return ImageLoader.Builder(context)
+            .memoryCache {
+                MemoryCache.Builder()
+                    .maxSizePercent(context, 0.12)
+                    .build()
+            }
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(File(context.cacheDir, "image_cache").toOkioPath())
+                    .maxSizeBytes(32L * 1024L * 1024L)
+                    .build()
+            }
+            .build()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            runCatching {
+                SingletonImageLoader.get(this).memoryCache?.clear()
+            }
+            ThumbnailResolutionCache.clear()
+            ChannelAvatarCache.clear()
+            shortsRepository.clearStreamCache()
+        }
     }
 
     private fun createDownloadNotificationChannel() {

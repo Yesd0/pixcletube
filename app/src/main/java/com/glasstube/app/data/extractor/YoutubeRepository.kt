@@ -6,6 +6,7 @@ import com.glasstube.app.data.local.WatchHistoryEntity
 import com.glasstube.app.shorts.ShortItem
 import com.glasstube.app.shorts.ShortsRepository
 import com.glasstube.app.util.TextCleaner
+import com.glasstube.app.util.VideoCode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -333,8 +334,8 @@ class YoutubeRepository(
     ): VideoDetails = withContext(Dispatchers.IO) {
         ensureInitialized()
         val normalizedUrl = normalizePlayableVideoUrl(videoUrl)
-        val videoId = ShortsRepository.extractVideoId(normalizedUrl)
-            ?: ShortsRepository.extractVideoId(videoUrl)
+        val videoId = VideoCode.extractAnyVideoId(normalizedUrl)
+            ?: VideoCode.extractAnyVideoId(videoUrl)
 
         if (forceBackupClient != null && !videoId.isNullOrBlank()) {
             val backup = fetchVideoDetailsViaInnertube(videoId, normalizedUrl, forceBackupClient)

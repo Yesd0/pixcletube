@@ -1,6 +1,6 @@
 package com.glasstube.app.util
 
-import com.glasstube.app.shorts.ShortsRepository
+import android.net.Uri
 
 /**
  * Deterministic, offline, cross-device video code codec.
@@ -12,12 +12,14 @@ import com.glasstube.app.shorts.ShortsRepository
  *  - 4-bit checksum (prevents normal `#hashtags` and typos from false-matching)
  *  - 14-char case-insensitive Crockford Base32 encoding
  *
- * Because it is purely mathematical, a video's `#CODE` never changes and resolves
- * to the exact same video on every device with zero server or database needed.
+ * Accepts `#XXXXX-XXXX-XXXXX`, `XXXXX-XXXX-XXXXX`, `#XXXXXXXXXXXXXX`,
+ * lowercase/spaced input, `O/I/L` typo normalization, and pasted `Code: #...`.
  */
 object VideoCode {
     private const val B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
     private const val CROCK = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+    private val DASHED_545_REGEX = Regex("""^[A-Za-z0-9]{5}[-\s][A-Za-z0-9]{4}[-\s][A-Za-z0-9]{5}$""")
+    private val RAW_ID_REGEX = Regex("""^[A-Za-z0-9_-]{11}$""")
     private val MASK = intArrayOf(
         1, 0, 1, 1, 0, 0, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1,
         1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 1, 0, 0, 1,
@@ -26,8 +28,28 @@ object VideoCode {
         1, 0
     )
 
+    fun extractAnyVideoId(url: String): String? {
+        val trimmed = url.trim()
+        if (trimmed.isBlank()) return null
+        if (RAW_ID_REGEX.matches(trimmed)) return trimmed
+        val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return null
+        uri.getQueryParameter("v")?.takeIf { RAW_ID_REGEX.matches(it) }?.let { return it }
+        val host = uri.host.orEmpty().lowercase()
+        val segments = uri.pathSegments
+        if (host.contains("youtu.be") && segments.isNotEmpty()) {
+            val id = segments.firstOrNull().orEmpty()
+            if (RAW_ID_REGEX.matches(id)) return id
+        }
+        val markerIdx = segments.indexOfFirst { it == "shorts" || it == "live" || it == "embed" || it == "v" }
+        if (markerIdx >= 0 && markerIdx + 1 < segments.size) {
+            val id = segments[markerIdx + 1]
+            if (RAW_ID_REGEX.matches(id)) return id
+        }
+        return null
+    }
+
     fun fromVideoUrl(videoUrl: String): String? {
-        val vid = ShortsRepository.extractVideoId(videoUrl) ?: return null
+        val vid = extractAnyVideoId(videoUrl) ?: return null
         return encodeFromVideoId(vid)
     }
 
@@ -64,9 +86,16 @@ object VideoCode {
     }
 
     fun decodeToVideoId(rawInput: String): String? {
-        val trimmed = rawInput.trim()
-        if (!trimmed.startsWith('#')) return null
-        val normalized = trimmed.substring(1)
+        var trimmed = rawInput.trim()
+        if (trimmed.startsWith("code:", ignoreCase = true)) {
+            trimmed = trimmed.substring(5).trim()
+        }
+        val hasHash = trimmed.startsWith('#')
+        val body = if (hasHash) trimmed.substring(1).trim() else trimmed
+        if (!hasHash && !DASHED_545_REGEX.matches(body)) {
+            return null
+        }
+        val normalized = body
             .replace("-", "")
             .replace(" ", "")
             .uppercase()

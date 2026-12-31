@@ -320,6 +320,9 @@ fun TvShortsScreen(
                     shortsRepository.resolveShortStream(up.videoId, preferredAudioCode)
                         .getOrNull()
                         ?.let { src ->
+                            if (resolvedCache.size >= 20) {
+                                resolvedCache.keys.firstOrNull { k -> k != item.videoId }?.let(resolvedCache::remove)
+                            }
                             resolvedCache[up.videoId] = src
                             ShortsMediaCache.prefetchStream(context, src)
                         }
