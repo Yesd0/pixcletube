@@ -2,6 +2,7 @@ package com.glasstube.app.ui.screens
 
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
+import android.graphics.Color as AndroidColor
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
@@ -10,6 +11,10 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -84,6 +89,8 @@ fun YouTubeSignInSheet(
     var currentUrl by remember(mode) { mutableStateOf(startUrl) }
     var capturedLocally by remember(mode) { mutableStateOf(false) }
     var leftSwitcherOnce by remember(mode) { mutableStateOf(false) }
+    var isHidingYouTubeFlash by remember(mode) { mutableStateOf(false) }
+    var hasRevealedAuthPage by remember(mode) { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
     fun collectMergedYouTubeCookies(): String {
@@ -104,29 +111,44 @@ fun YouTubeSignInSheet(
         return hasSapisid && hasSid
     }
 
-    fun tryAutoComplete(url: String?) {
-        if (capturedLocally || isConnecting) return
+    fun isAllowedInteractivePage(rawUrl: String): Boolean {
+        val host = runCatching { android.net.Uri.parse(rawUrl).host }.getOrNull().orEmpty().lowercase()
+        return if (mode == YouTubeWebSheetMode.CHANNEL_SWITCHER) {
+            rawUrl.contains("channel_switcher") || host.endsWith("accounts.google.com")
+        } else {
+            host.endsWith("accounts.google.com")
+        }
+    }
+
+    fun tryAutoComplete(url: String?, view: WebView? = webViewRef): Boolean {
+        if (capturedLocally || isConnecting) return true
         val rawUrl = url.orEmpty()
-        val host = runCatching { android.net.Uri.parse(rawUrl).host }.getOrNull().orEmpty()
-        if (!host.endsWith("youtube.com")) return
+        val host = runCatching { android.net.Uri.parse(rawUrl).host }.getOrNull().orEmpty().lowercase()
+        if (!host.endsWith("youtube.com")) return false
 
         if (mode == YouTubeWebSheetMode.CHANNEL_SWITCHER) {
             // Stay open while user is actively choosing a channel on /channel_switcher or /signin_passive
             if (rawUrl.contains("channel_switcher") || rawUrl.contains("signin")) {
-                return
+                return false
             }
-            if (!leftSwitcherOnce && rawUrl.contains("m.youtube.com") || rawUrl == "https://www.youtube.com/") {
+            if (!leftSwitcherOnce && (rawUrl.contains("m.youtube.com") || rawUrl == "https://www.youtube.com/")) {
                 leftSwitcherOnce = true
             }
-            if (!leftSwitcherOnce) return
+            if (!leftSwitcherOnce) return false
         }
+
+        // Hide the WebView immediately on any redirect to youtube.com so the web homepage never flashes
+        isHidingYouTubeFlash = true
 
         val cookies = collectMergedYouTubeCookies()
         if (hasAuthenticatedSession(cookies)) {
             capturedLocally = true
             CookieManager.getInstance().flush()
+            view?.stopLoading()
             onCookiesCaptured(cookies)
+            return true
         }
+        return false
     }
 
     BackHandler {
@@ -246,6 +268,7 @@ fun YouTubeSignInSheet(
                     modifier = Modifier.fillMaxSize(),
                     factory = { ctx ->
                         WebView(ctx).apply {
+                            setBackgroundColor(AndroidColor.parseColor("#0F0F0F"))
                             layoutParams = ViewGroup.LayoutParams(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -273,6 +296,9 @@ fun YouTubeSignInSheet(
                             webChromeClient = object : WebChromeClient() {
                                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                                     pageProgress = newProgress
+                                    if (newProgress >= 75 && isAllowedInteractivePage(currentUrl) && !isHidingYouTubeFlash) {
+                                        hasRevealedAuthPage = true
+                                    }
                                 }
                             }
 
@@ -284,7 +310,15 @@ fun YouTubeSignInSheet(
                                     val target = request?.url?.toString().orEmpty()
                                     if (target.isNotBlank()) {
                                         currentUrl = target
-                                        tryAutoComplete(target)
+                                        if (tryAutoComplete(target, view)) {
+                                            return true
+                                        }
+                                        if (!isAllowedInteractivePage(target)) {
+                                            val host = runCatching { android.net.Uri.parse(target).host }.getOrNull().orEmpty().lowercase()
+                                            if (host.endsWith("youtube.com")) {
+                                                isHidingYouTubeFlash = true
+                                            }
+                                        }
                                     }
                                     return false
                                 }
@@ -292,14 +326,23 @@ fun YouTubeSignInSheet(
                                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                     if (!url.isNullOrBlank()) {
                                         currentUrl = url
-                                        tryAutoComplete(url)
+                                        if (tryAutoComplete(url, view)) return
+                                        if (!isAllowedInteractivePage(url)) {
+                                            val host = runCatching { android.net.Uri.parse(url).host }.getOrNull().orEmpty().lowercase()
+                                            if (host.endsWith("youtube.com")) {
+                                                isHidingYouTubeFlash = true
+                                            }
+                                        }
                                     }
                                 }
 
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     if (!url.isNullOrBlank()) {
                                         currentUrl = url
-                                        tryAutoComplete(url)
+                                        if (tryAutoComplete(url, view)) return
+                                        if (isAllowedInteractivePage(url) && !isHidingYouTubeFlash) {
+                                            hasRevealedAuthPage = true
+                                        }
                                     }
                                 }
                             }
@@ -310,11 +353,16 @@ fun YouTubeSignInSheet(
                     }
                 )
 
-                if (isConnecting || capturedLocally) {
+                val showOpaqueCover = isConnecting || capturedLocally || isHidingYouTubeFlash || !hasRevealedAuthPage
+                AnimatedVisibility(
+                    visible = showOpaqueCover,
+                    enter = fadeIn(tween(120)),
+                    exit = fadeOut(tween(180))
+                ) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(MonochromeColors.Obsidian.copy(alpha = 0.88f)),
+                            .background(MonochromeColors.Obsidian),
                         contentAlignment = Alignment.Center
                     ) {
                         FrostedGlassCard(modifier = Modifier.padding(24.dp)) {
@@ -330,12 +378,19 @@ fun YouTubeSignInSheet(
                                 Spacer(modifier = Modifier.width(16.dp))
                                 Column {
                                     Text(
-                                        text = "Connecting Your YouTube Account",
+                                        text = when {
+                                            isConnecting || capturedLocally || isHidingYouTubeFlash -> "Connecting Your Account"
+                                            mode == YouTubeWebSheetMode.CHANNEL_SWITCHER -> "Loading Channels"
+                                            else -> "Opening Google Sign-In"
+                                        },
                                         style = MaterialTheme.typography.titleMedium
                                     )
                                     Spacer(modifier = Modifier.height(4.dp))
                                     Text(
-                                        text = "Syncing profile and subscriptions...",
+                                        text = when {
+                                            isConnecting || capturedLocally || isHidingYouTubeFlash -> "Finishing sign-in and syncing..."
+                                            else -> "Please wait a moment..."
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MonochromeColors.Silver
                                     )
