@@ -1,11 +1,19 @@
 package com.glasstube.app.ui.components
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -392,8 +400,9 @@ fun SlidingUnderlineTabItem(
 }
 
 /**
- * Signature Subscribe pill: vibrant YouTube Red (#E62117) when unsubscribed,
- * smoothly morphing into a calm dark outlined pill when subscribed.
+ * Crisp monochrome Subscribe pill: pure white (#F5F5F7) with black text when unsubscribed,
+ * bursting with an expanding ring + radial sparkle dots and tactile spring pop on subscribe,
+ * settling into a calm dark outlined pill with a crisp white checkmark.
  */
 @Composable
 fun SubscribeRedButton(
@@ -403,49 +412,141 @@ fun SubscribeRedButton(
     height: Dp = 38.dp
 ) {
     val bgColor by animateColorAsState(
-        targetValue = if (isSubscribed) Color.Transparent else MonochromeColors.LiveAccent,
-        animationSpec = tween(220),
+        targetValue = if (isSubscribed) Color(0xFF141417) else Color(0xFFF5F5F7),
+        animationSpec = tween(260),
         label = "subBg"
     )
     val borderColor by animateColorAsState(
-        targetValue = if (isSubscribed) Color(0xFF424242) else MonochromeColors.LiveAccent,
-        animationSpec = tween(220),
+        targetValue = if (isSubscribed) Color(0xFF343438) else Color(0xFFF5F5F7),
+        animationSpec = tween(260),
         label = "subBorder"
     )
     val labelColor by animateColorAsState(
-        targetValue = if (isSubscribed) MonochromeColors.Silver else MonochromeColors.PureLight,
-        animationSpec = tween(220),
+        targetValue = if (isSubscribed) Color(0xFFE5E5EA) else Color(0xFF000000),
+        animationSpec = tween(260),
         label = "subText"
     )
 
-    Row(
-        modifier = modifier
-            .height(height)
-            .clip(RoundedCornerShape(50))
-            .background(bgColor)
-            .border(1.dp, borderColor, RoundedCornerShape(50))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 20.dp),
-        horizontalArrangement = Arrangement.Center,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        if (isSubscribed) {
-            Icon(
-                imageVector = Icons.Rounded.Check,
-                contentDescription = null,
-                tint = labelColor,
-                modifier = Modifier.size(15.dp)
+    val burstProgress = remember { Animatable(0f) }
+    val popScale = remember { Animatable(1f) }
+    var prevSubscribed by remember { mutableStateOf(isSubscribed) }
+
+    LaunchedEffect(isSubscribed) {
+        if (isSubscribed && !prevSubscribed) {
+            popScale.snapTo(0.88f)
+            popScale.animateTo(
+                targetValue = 1.07f,
+                animationSpec = tween(140, easing = CubicBezierEasing(0.2f, 0f, 0.2f, 1f))
             )
-            Spacer(modifier = Modifier.width(5.dp))
+            popScale.animateTo(
+                targetValue = 1.0f,
+                animationSpec = spring(dampingRatio = 0.55f, stiffness = Spring.StiffnessMedium)
+            )
+        } else if (!isSubscribed && prevSubscribed) {
+            popScale.snapTo(0.93f)
+            popScale.animateTo(1f, spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium))
         }
-        Text(
-            text = if (isSubscribed) "Subscribed" else "Subscribe",
-            style = MaterialTheme.typography.labelLarge.copy(
-                color = labelColor,
-                fontWeight = FontWeight.SemiBold
-            ),
-            maxLines = 1,
-            softWrap = false
-        )
+        prevSubscribed = isSubscribed
+    }
+
+    // Track explicit click trigger so burst plays reliably on every subscribe tap
+    var burstTicket by remember { mutableStateOf(0) }
+    LaunchedEffect(burstTicket) {
+        if (burstTicket > 0) {
+            burstProgress.snapTo(0f)
+            burstProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 580, easing = CubicBezierEasing(0.16f, 1f, 0.3f, 1f))
+            )
+        }
+    }
+
+    val checkScale by animateFloatAsState(
+        targetValue = if (isSubscribed) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.55f, stiffness = Spring.StiffnessMedium),
+        label = "subCheckScale"
+    )
+
+    Box(
+        modifier = modifier,
+        contentAlignment = Alignment.Center
+    ) {
+        // Expanding monochrome ring + 8 subtle radial sparkle particles on subscribe
+        val p = burstProgress.value
+        if (p in 0.01f..0.99f) {
+            Canvas(modifier = Modifier.matchParentSize()) {
+                val alpha = (1f - p).coerceIn(0f, 1f)
+                val expandX = p * 22.dp.toPx()
+                val expandY = p * 14.dp.toPx()
+                drawRoundRect(
+                    color = Color.White.copy(alpha = alpha * 0.55f),
+                    topLeft = Offset(-expandX / 2f, -expandY / 2f),
+                    size = Size(size.width + expandX, size.height + expandY),
+                    cornerRadius = CornerRadius((size.height + expandY) / 2f),
+                    style = Stroke(width = (1.8f * alpha + 0.4f).dp.toPx())
+                )
+                val cx = size.width / 2f
+                val cy = size.height / 2f
+                val rxBase = size.width * 0.48f
+                val ryBase = size.height * 0.56f
+                val travel = p * 20.dp.toPx()
+                for (i in 0 until 8) {
+                    val angle = (i * (2.0 * PI / 8.0)) + 0.35
+                    val px = cx + ((rxBase + travel) * cos(angle)).toFloat()
+                    val py = cy + ((ryBase + travel * 0.72f) * sin(angle)).toFloat()
+                    val r = (3.2f * (1f - p * 0.75f)).dp.toPx()
+                    drawCircle(
+                        color = Color.White.copy(alpha = alpha * 0.85f),
+                        radius = r,
+                        center = Offset(px, py)
+                    )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .height(height)
+                .graphicsLayer {
+                    scaleX = popScale.value
+                    scaleY = popScale.value
+                }
+                .clip(RoundedCornerShape(50))
+                .background(bgColor)
+                .border(1.dp, borderColor, RoundedCornerShape(50))
+                .clickable {
+                    if (!isSubscribed) {
+                        burstTicket++
+                    }
+                    onClick()
+                }
+                .padding(horizontal = 20.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (isSubscribed) {
+                Icon(
+                    imageVector = Icons.Rounded.Check,
+                    contentDescription = null,
+                    tint = labelColor,
+                    modifier = Modifier
+                        .size(15.dp)
+                        .graphicsLayer {
+                            scaleX = checkScale
+                            scaleY = checkScale
+                        }
+                )
+                Spacer(modifier = Modifier.width(5.dp))
+            }
+            Text(
+                text = if (isSubscribed) "Subscribed" else "Subscribe",
+                style = MaterialTheme.typography.labelLarge.copy(
+                    color = labelColor,
+                    fontWeight = FontWeight.SemiBold
+                ),
+                maxLines = 1,
+                softWrap = false
+            )
+        }
     }
 }

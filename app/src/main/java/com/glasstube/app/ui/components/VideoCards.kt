@@ -24,6 +24,7 @@ import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.ThumbUp
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Person
@@ -37,6 +38,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -513,8 +515,8 @@ fun CompactVideoRow(
 }
 
 /**
- * Search Hero Channel Card directly inspired by reference screenshot Photo 12.10.03.jpg:
- * Big circular avatar + bold name + @handle + subscriber count, and two wide equal rounded pills below.
+ * Clean monochrome Search Channel card (zero blue/teal glow or blur).
+ * Crisp #121215 -> #09090B surface, 1.dp #202024 border, white primary View channel pill.
  */
 @Composable
 fun ChannelResultCard(
@@ -522,16 +524,27 @@ fun ChannelResultCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val handle = remember(channel.name) {
+        val cleaned = channel.name.trim()
+        if (cleaned.startsWith("@")) cleaned else "@${cleaned.replace(" ", "").lowercase()}"
+    }
+    val subs = if (channel.subscriberCount >= 0L) {
+        Formatters.formatCompactCount(channel.subscriberCount, "subscribers")
+    } else "YouTube channel"
+
     Column(
         modifier = modifier
             .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 8.dp)
+            .clip(RoundedCornerShape(20.dp))
             .background(
                 Brush.verticalGradient(
-                    listOf(Color(0xFF0E2428), MonochromeColors.Obsidian)
+                    listOf(Color(0xFF121215), Color(0xFF09090B))
                 )
             )
+            .border(1.dp, Color(0xFF202024), RoundedCornerShape(20.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 14.dp),
+            .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Row(
@@ -541,9 +554,10 @@ fun ChannelResultCard(
         ) {
             Box(
                 modifier = Modifier
-                    .size(72.dp)
+                    .size(64.dp)
                     .clip(CircleShape)
-                    .background(MonochromeColors.Graphite),
+                    .background(Color(0xFF1A1A1E))
+                    .border(1.dp, Color(0xFF2C2C32), CircleShape),
                 contentAlignment = Alignment.Center
             ) {
                 if (channel.avatarUrl.isNotBlank()) {
@@ -554,43 +568,52 @@ fun ChannelResultCard(
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {
-                    Icon(
-                        imageVector = Icons.Rounded.Person,
-                        contentDescription = null,
-                        tint = MonochromeColors.Silver,
-                        modifier = Modifier.size(32.dp)
+                    Text(
+                        text = channel.name.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "C",
+                        style = MaterialTheme.typography.headlineSmall.copy(
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold
+                        )
                     )
                 }
             }
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     Text(
                         text = channel.name,
-                        style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                        style = MaterialTheme.typography.titleLarge.copy(
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold
+                        ),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    VerifiedBadge(size = 15.dp)
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = "Verified",
+                        tint = Color(0xFFD4D4D8),
+                        modifier = Modifier.size(15.dp)
+                    )
                 }
-                val handle = "@${channel.name.replace(" ", "").lowercase()}"
                 Text(
-                    text = handle,
+                    text = "$handle • $subs",
                     style = MaterialTheme.typography.bodySmall,
                     color = MonochromeColors.Silver,
-                    maxLines = 1
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
-                val subs = if (channel.subscriberCount >= 0L) {
-                    Formatters.formatCompactCount(channel.subscriberCount, "subscribers")
-                } else "YouTube channel"
-                Text(
-                    text = subs,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MonochromeColors.Silver,
-                    maxLines = 1
-                )
+                if (channel.description.isNotBlank()) {
+                    Text(
+                        text = channel.description.trim(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MonochromeColors.Ash,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
 
@@ -603,40 +626,34 @@ fun ChannelResultCard(
                     .weight(1f)
                     .height(40.dp)
                     .clip(RoundedCornerShape(50))
-                    .background(Color(0xFF223034))
-                    .border(0.8.dp, Color(0xFF33474C), RoundedCornerShape(50))
+                    .background(Color(0xFFF5F5F7))
                     .clickable(onClick = onClick),
                 contentAlignment = Alignment.Center
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Notifications,
-                        contentDescription = null,
-                        tint = Color.White,
-                        modifier = Modifier.size(16.dp)
+                Text(
+                    text = "View channel",
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        color = Color.Black,
+                        fontWeight = FontWeight.SemiBold
                     )
-                    Text(
-                        text = "Open",
-                        style = MaterialTheme.typography.labelLarge.copy(color = Color.White)
-                    )
-                }
+                )
             }
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .height(40.dp)
                     .clip(RoundedCornerShape(50))
-                    .background(Color.Transparent)
-                    .border(1.dp, Color(0xFF42585E), RoundedCornerShape(50))
+                    .background(Color(0xFF1A1A1E))
+                    .border(0.8.dp, Color(0xFF2C2C32), RoundedCornerShape(50))
                     .clickable(onClick = onClick),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = "View Channel",
-                    style = MaterialTheme.typography.labelLarge.copy(color = Color.White)
+                    text = "Open",
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        color = Color.White,
+                        fontWeight = FontWeight.Medium
+                    )
                 )
             }
         }

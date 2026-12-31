@@ -551,11 +551,12 @@ fun HomeScreen(
             }
         }
 
-        // Curved monochrome top bar smoothly hides when scrolling down and returns when scrolling up
+        // Curved monochrome top bar glides smoothly away when scrolling down and gently back when scrolling up
+        val chromeGlideEasing = remember { CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f) }
         AnimatedVisibility(
             visible = isChromeVisible,
-            enter = if (reduceMotion) fadeIn(snap()) else slideInVertically(tween(240)) { -it } + fadeIn(tween(180)),
-            exit = if (reduceMotion) fadeOut(snap()) else slideOutVertically(tween(220)) { -it } + fadeOut(tween(160)),
+            enter = if (reduceMotion) fadeIn(snap()) else slideInVertically(tween(460, easing = chromeGlideEasing)) { -it } + fadeIn(tween(380)),
+            exit = if (reduceMotion) fadeOut(snap()) else slideOutVertically(tween(460, easing = chromeGlideEasing)) { -it } + fadeOut(tween(360)),
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()

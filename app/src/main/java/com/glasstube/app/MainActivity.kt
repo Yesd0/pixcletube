@@ -334,8 +334,9 @@ private fun GlassTubeRoot(
     val context = LocalContext.current
     val isImeVisible = WindowInsets.ime.getBottom(density) > 0
     var isHomeChromeVisible by remember { mutableStateOf(true) }
+    var isSearchChromeVisible by remember { mutableStateOf(true) }
 
-    // Auto-hide top bar and bottom dock when scrolling down; show again when scrolling up
+    // Smoothly auto-hide top bar and bottom dock after deliberate scroll down; return gently on scroll up
     LaunchedEffect(homeListState, selectedTab) {
         if (selectedTab != AppTab.HOME) {
             isHomeChromeVisible = true
@@ -347,7 +348,7 @@ private fun GlassTubeRoot(
         snapshotFlow {
             homeListState.firstVisibleItemIndex to homeListState.firstVisibleItemScrollOffset
         }.collect { (index, offset) ->
-            if (index == 0 && offset < 80) {
+            if (index == 0 && offset < 120) {
                 isHomeChromeVisible = true
                 accumDelta = 0
                 prevIndex = index
@@ -365,14 +366,18 @@ private fun GlassTubeRoot(
                 accumDelta = 0
             }
             accumDelta += dy
-            if (accumDelta > 36) {
+            if (accumDelta > 96) {
                 isHomeChromeVisible = false
                 accumDelta = 0
-            } else if (accumDelta < -24) {
+            } else if (accumDelta < -64) {
                 isHomeChromeVisible = true
                 accumDelta = 0
             }
         }
+    }
+
+    LaunchedEffect(searchState.isOpen) {
+        if (!searchState.isOpen) isSearchChromeVisible = true
     }
 
     val isHomeScrolledDown by remember {
@@ -595,7 +600,8 @@ private fun GlassTubeRoot(
         }
 
         val isFullModalOpen = isSettingsOpen || accountState.isOpen || activePlaylist != null
-        val hideDockForScroll = selectedTab == AppTab.HOME && !searchState.isOpen && !channelState.isOpen && !isHomeChromeVisible
+        val hideDockForScroll = (selectedTab == AppTab.HOME && !searchState.isOpen && !channelState.isOpen && !isHomeChromeVisible) ||
+            (searchState.isOpen && !isSearchChromeVisible)
         val showBottomDock = !accountState.isYouTubeSignInOpen &&
             !playerState.isExpanded &&
             !(searchState.isOpen && isImeVisible) &&
@@ -603,7 +609,7 @@ private fun GlassTubeRoot(
             !hideDockForScroll
         val hasMiniPlayer = playerState.hasActiveSession && !playerState.isExpanded
         val miniPlayerExtraBottom = if (hasMiniPlayer) 46.dp else 0.dp
-        val searchBottomPadding = (if (showBottomDock) 84.dp else 0.dp) + miniPlayerExtraBottom
+        val searchBottomPadding = (if (!isImeVisible && !isFullModalOpen) 84.dp else 0.dp) + miniPlayerExtraBottom
 
         // Search Page Overlay (feeds searchHazeState so the glass bottom bar & mini-player blur real search results)
         AnimatedVisibility(
@@ -632,7 +638,8 @@ private fun GlassTubeRoot(
                 extraBottomPadding = searchBottomPadding,
                 hazeSourceState = searchHazeState,
                 onSaveToPlaylist = viewModel::openSaveToPlaylist,
-                onMoreVideoClick = viewModel::openVideoOptions
+                onMoreVideoClick = viewModel::openVideoOptions,
+                onChromeVisibilityChanged = { visible -> isSearchChromeVisible = visible }
             )
         }
 
@@ -642,12 +649,13 @@ private fun GlassTubeRoot(
             accountState.session.avatarUrl
         }
 
-        // Fixed Bottom Monochrome Dock (full width, max 480.dp centred on wide screens, no shadow/blur)
+        // Fixed Bottom Monochrome Dock (slow, smooth glide when auto-hiding on Home & Search)
         val reduceMotion = rememberReduceMotion()
+        val dockGlideEasing = remember { CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f) }
         AnimatedVisibility(
             visible = showBottomDock,
-            enter = if (reduceMotion) fadeIn(snap()) else slideInVertically { it } + fadeIn(tween(200)),
-            exit = if (reduceMotion) fadeOut(snap()) else slideOutVertically { it } + fadeOut(tween(170)),
+            enter = if (reduceMotion) fadeIn(snap()) else slideInVertically(tween(460, easing = dockGlideEasing)) { it } + fadeIn(tween(380)),
+            exit = if (reduceMotion) fadeOut(snap()) else slideOutVertically(tween(460, easing = dockGlideEasing)) { it } + fadeOut(tween(360)),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()

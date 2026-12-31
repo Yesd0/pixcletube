@@ -1599,14 +1599,24 @@ private fun SegmentedVideoTimeline(
             }
         }
 
-        // Smooth "Most Replayed" cubic Bezier heatmap graph directly above the timeline bar
-        if (heatmapMarkers.size >= 8 && !isLive) {
+        // Smooth "Most Replayed" cubic Bezier heatmap graph shown ONLY while scrubbing the timeline
+        val heatmapReveal by animateFloatAsState(
+            targetValue = if (isScrubbing && heatmapMarkers.size >= 8 && !isLive) 1f else 0f,
+            animationSpec = tween(durationMillis = 220),
+            label = "heatmapReveal"
+        )
+        if (heatmapMarkers.size >= 8 && !isLive && heatmapReveal > 0.01f) {
             Canvas(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
                     .height(heatmapHeightDp)
                     .offset(y = (-heatmapHeightDp) + 6.dp)
+                    .graphicsLayer {
+                        alpha = heatmapReveal
+                        scaleY = heatmapReveal
+                        transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 1f)
+                    }
             ) {
                 val w = size.width
                 val h = size.height

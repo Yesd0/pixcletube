@@ -1,5 +1,12 @@
 package com.glasstube.app.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -56,9 +63,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -66,6 +75,8 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -115,12 +126,22 @@ fun SearchScreen(
     extraBottomPadding: Dp = 0.dp,
     hazeSourceState: HazeState? = null,
     onSaveToPlaylist: ((com.glasstube.app.data.extractor.VideoItem) -> Unit)? = null,
-    onMoreVideoClick: ((com.glasstube.app.data.extractor.VideoItem) -> Unit)? = null
+    onMoreVideoClick: ((com.glasstube.app.data.extractor.VideoItem) -> Unit)? = null,
+    onChromeVisibilityChanged: (Boolean) -> Unit = {}
 ) {
     val focusRequester = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
+    val density = LocalDensity.current
     val resultsListState = rememberLazyListState()
     var showFilterDialog by remember { mutableStateOf(false) }
+    var isHeaderVisible by remember { mutableStateOf(true) }
+    var headerHeightPx by remember { mutableIntStateOf(0) }
+    val measuredHeaderHeight = if (headerHeightPx > 0) {
+        with(density) { headerHeightPx.toDp() }
+    } else {
+        136.dp
+    }
+    val chromeGlideEasing = remember { CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f) }
     val hasActiveFilter = state.typeFilter != SearchTypeFilter.ALL ||
         state.durationFilter != SearchDurationFilter.ANY ||
         state.sortFilter != SearchSortFilter.RELEVANCE
@@ -145,6 +166,57 @@ fun SearchScreen(
         }
     }
 
+    val showSuggestionsMode = state.activeQuery == null ||
+        (state.query.trim() != state.activeQuery && !state.isLoading)
+
+    LaunchedEffect(showSuggestionsMode, state.activeQuery) {
+        isHeaderVisible = true
+        onChromeVisibilityChanged(true)
+    }
+
+    LaunchedEffect(resultsListState, showSuggestionsMode) {
+        if (showSuggestionsMode) {
+            isHeaderVisible = true
+            onChromeVisibilityChanged(true)
+            return@LaunchedEffect
+        }
+        var prevIndex = resultsListState.firstVisibleItemIndex
+        var prevOffset = resultsListState.firstVisibleItemScrollOffset
+        var accumDelta = 0
+        snapshotFlow {
+            resultsListState.firstVisibleItemIndex to resultsListState.firstVisibleItemScrollOffset
+        }.collect { (index, offset) ->
+            if (index == 0 && offset < 120) {
+                isHeaderVisible = true
+                onChromeVisibilityChanged(true)
+                accumDelta = 0
+                prevIndex = index
+                prevOffset = offset
+                return@collect
+            }
+            val dy = when {
+                index > prevIndex -> 120
+                index < prevIndex -> -120
+                else -> offset - prevOffset
+            }
+            prevIndex = index
+            prevOffset = offset
+            if ((dy > 0 && accumDelta < 0) || (dy < 0 && accumDelta > 0)) {
+                accumDelta = 0
+            }
+            accumDelta += dy
+            if (accumDelta > 96) {
+                isHeaderVisible = false
+                onChromeVisibilityChanged(false)
+                accumDelta = 0
+            } else if (accumDelta < -64) {
+                isHeaderVisible = true
+                onChromeVisibilityChanged(true)
+                accumDelta = 0
+            }
+        }
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -152,196 +224,16 @@ fun SearchScreen(
     ) {
         AmbientMonochromeBackdrop()
 
-        Column(
+        // Content fills screen behind the smoothly auto-hiding Search header
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding()
                 .navigationBarsPadding()
         ) {
-            // Pure YouTube-modern Search Top Bar matching Photo 12.09.37.jpg: <  (Search YouTube)  [Filter]
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                IconButton(onClick = onClose, modifier = Modifier.size(38.dp)) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                        contentDescription = "Back",
-                        tint = MonochromeColors.PureLight
-                    )
-                }
-
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(42.dp)
-                        .clip(RoundedCornerShape(50))
-                        .background(MonochromeColors.Smoke)
-                        .padding(horizontal = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
-                        modifier = Modifier.weight(1f),
-                        contentAlignment = Alignment.CenterStart
-                    ) {
-                        if (state.query.isEmpty()) {
-                            Text(
-                                text = "Search YouTube",
-                                style = MaterialTheme.typography.bodyLarge.copy(color = MonochromeColors.Silver)
-                            )
-                        }
-                        BasicTextField(
-                            value = state.query,
-                            onValueChange = onQueryChange,
-                            singleLine = true,
-                            textStyle = MaterialTheme.typography.bodyLarge.copy(color = MonochromeColors.PureLight),
-                            cursorBrush = SolidColor(MonochromeColors.PureLight),
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                            keyboardActions = KeyboardActions(
-                                onSearch = {
-                                    focusManager.clearFocus()
-                                    onSubmit(state.query)
-                                }
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .focusRequester(focusRequester)
-                        )
-                    }
-                    if (state.query.isNotEmpty()) {
-                        IconButton(
-                            onClick = {
-                                onClearQuery()
-                                focusRequester.requestFocus()
-                            },
-                            modifier = Modifier.size(28.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "Clear",
-                                tint = MonochromeColors.PureLight,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-                }
-
-                Box(
-                    modifier = Modifier
-                        .size(40.dp)
-                        .clip(CircleShape)
-                        .background(if (hasActiveFilter) MonochromeColors.SoftIcePill else MonochromeColors.Smoke)
-                        .clickable { showFilterDialog = true },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Tune,
-                        contentDescription = "Filters & Region",
-                        tint = if (hasActiveFilter) MonochromeColors.Obsidian else MonochromeColors.PureLight,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-            }
-
-            // Icon + Label Explore Category Tabs with gliding red underline
-            val exploreCategories = listOf(
-                Triple("Trend", Icons.Rounded.LocalFireDepartment, "trending"),
-                Triple("Music", Icons.Rounded.MusicNote, "music"),
-                Triple("Gaming", Icons.Rounded.SportsEsports, "gaming"),
-                Triple("Learning", Icons.Rounded.School, "science coding learning")
-            )
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly
-            ) {
-                exploreCategories.forEach { (label, icon, q) ->
-                    val isSelected = state.activeQuery?.equals(q, ignoreCase = true) == true
-                    SlidingUnderlineTabItem(
-                        label = label,
-                        icon = icon,
-                        selected = isSelected,
-                        onClick = {
-                            focusManager.clearFocus()
-                            onSubmit(q)
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-
-            // Inline Concept Dropdown Triggers: Date/Type & Sort by & Region
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(18.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    modifier = Modifier.clickable { showFilterDialog = true },
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp)
-                ) {
-                    Text(
-                        text = "Type : ${state.typeFilter.label}",
-                        style = MaterialTheme.typography.labelLarge.copy(color = MonochromeColors.PureLight)
-                    )
-                    Icon(
-                        imageVector = Icons.Rounded.KeyboardArrowDown,
-                        contentDescription = null,
-                        tint = MonochromeColors.Silver,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-                Row(
-                    modifier = Modifier.clickable { showFilterDialog = true },
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp)
-                ) {
-                    Text(
-                        text = "Sort by : ${state.sortFilter.label}",
-                        style = MaterialTheme.typography.labelLarge.copy(color = MonochromeColors.PureLight)
-                    )
-                    Icon(
-                        imageVector = Icons.Rounded.KeyboardArrowDown,
-                        contentDescription = null,
-                        tint = MonochromeColors.Silver,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-                Row(
-                    modifier = Modifier.clickable { showFilterDialog = true },
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Public,
-                        contentDescription = null,
-                        tint = MonochromeColors.Silver,
-                        modifier = Modifier.size(14.dp)
-                    )
-                    Text(
-                        text = currentRegionCode,
-                        style = MaterialTheme.typography.labelLarge.copy(color = MonochromeColors.Silver)
-                    )
-                }
-            }
-
-            HorizontalDivider(thickness = 0.8.dp, color = MonochromeColors.SpecularDim)
-
-            val showSuggestionsMode = state.activeQuery == null ||
-                (state.query.trim() != state.activeQuery && !state.isLoading)
-
             if (showSuggestionsMode) {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 24.dp + extraBottomPadding)
+                    contentPadding = PaddingValues(top = measuredHeaderHeight, bottom = 24.dp + extraBottomPadding)
                 ) {
                     if (state.suggestions.isNotEmpty()) {
                         items(state.suggestions, key = { "sug_$it" }) { suggestion ->
@@ -380,7 +272,10 @@ fun SearchScreen(
                     }
                 }
             } else if (state.isLoading) {
-                LazyColumn(modifier = Modifier.fillMaxSize()) {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(top = measuredHeaderHeight)
+                ) {
                     items(4, key = { "search_skeleton_$it" }) {
                         LoadingGlassSkeleton()
                     }
@@ -389,6 +284,7 @@ fun SearchScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
+                        .padding(top = measuredHeaderHeight)
                         .padding(24.dp),
                     contentAlignment = Alignment.Center
                 ) {
@@ -422,7 +318,7 @@ fun SearchScreen(
                 LazyColumn(
                     state = resultsListState,
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 24.dp + extraBottomPadding)
+                    contentPadding = PaddingValues(top = measuredHeaderHeight, bottom = 24.dp + extraBottomPadding)
                 ) {
                     if (state.channels.isNotEmpty()) {
                         items(state.channels, key = { "search_channel_${it.url}" }) { channel ->
@@ -496,6 +392,172 @@ fun SearchScreen(
                         }
                     }
                 }
+            }
+        }
+
+        // Smooth auto-hiding Search header: Search bar + Filter row only (4 category icons removed)
+        AnimatedVisibility(
+            visible = isHeaderVisible,
+            enter = slideInVertically(tween(460, easing = chromeGlideEasing)) { -it } + fadeIn(tween(380)),
+            exit = slideOutVertically(tween(460, easing = chromeGlideEasing)) { -it } + fadeOut(tween(360)),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF0A0A0D))
+                    .onSizeChanged { if (it.height > 0 && it.height != headerHeightPx) headerHeightPx = it.height }
+                    .statusBarsPadding()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    IconButton(onClick = onClose, modifier = Modifier.size(38.dp)) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "Back",
+                            tint = MonochromeColors.PureLight
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(42.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(MonochromeColors.Smoke)
+                            .padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier.weight(1f),
+                            contentAlignment = Alignment.CenterStart
+                        ) {
+                            if (state.query.isEmpty()) {
+                                Text(
+                                    text = "Search YouTube",
+                                    style = MaterialTheme.typography.bodyLarge.copy(color = MonochromeColors.Silver)
+                                )
+                            }
+                            BasicTextField(
+                                value = state.query,
+                                onValueChange = onQueryChange,
+                                singleLine = true,
+                                textStyle = MaterialTheme.typography.bodyLarge.copy(color = MonochromeColors.PureLight),
+                                cursorBrush = SolidColor(MonochromeColors.PureLight),
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                keyboardActions = KeyboardActions(
+                                    onSearch = {
+                                        focusManager.clearFocus()
+                                        onSubmit(state.query)
+                                    }
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .focusRequester(focusRequester)
+                            )
+                        }
+                        if (state.query.isNotEmpty()) {
+                            IconButton(
+                                onClick = {
+                                    onClearQuery()
+                                    focusRequester.requestFocus()
+                                },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Clear",
+                                    tint = MonochromeColors.PureLight,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(if (hasActiveFilter) Color(0xFFF5F5F7) else MonochromeColors.Smoke)
+                            .clickable { showFilterDialog = true },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Tune,
+                            contentDescription = "Filters & Region",
+                            tint = if (hasActiveFilter) Color.Black else MonochromeColors.PureLight,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+
+                // Inline filter trigger row: Type, Sort by, Region
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(18.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.clickable { showFilterDialog = true },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Text(
+                            text = "Type : ${state.typeFilter.label}",
+                            style = MaterialTheme.typography.labelLarge.copy(color = MonochromeColors.PureLight)
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = null,
+                            tint = MonochromeColors.Silver,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.clickable { showFilterDialog = true },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Text(
+                            text = "Sort by : ${state.sortFilter.label}",
+                            style = MaterialTheme.typography.labelLarge.copy(color = MonochromeColors.PureLight)
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = null,
+                            tint = MonochromeColors.Silver,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.clickable { showFilterDialog = true },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Public,
+                            contentDescription = null,
+                            tint = MonochromeColors.Silver,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = currentRegionCode,
+                            style = MaterialTheme.typography.labelLarge.copy(color = MonochromeColors.Silver)
+                        )
+                    }
+                }
+
+                HorizontalDivider(thickness = 0.8.dp, color = Color(0xFF1F1F24))
             }
         }
 
