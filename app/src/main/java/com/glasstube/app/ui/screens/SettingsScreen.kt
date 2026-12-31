@@ -398,7 +398,7 @@ fun SettingsScreen(
                 ) {
                     SettingsLabeledValue(
                         label = "Temporary App Cache",
-                        valueText = Formatters.formatBytes(cacheSizeBytes)
+                        value = Formatters.formatBytes(cacheSizeBytes)
                     )
                     MonochromeGlassPill(
                         label = "Clear Cache Only (${Formatters.formatBytes(cacheSizeBytes)})",
