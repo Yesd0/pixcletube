@@ -354,7 +354,7 @@ fun YouTubeSignInSheet(
                 )
 
                 val showOpaqueCover = isConnecting || capturedLocally || isHidingYouTubeFlash || !hasRevealedAuthPage
-                AnimatedVisibility(
+                androidx.compose.animation.AnimatedVisibility(
                     visible = showOpaqueCover,
                     enter = fadeIn(tween(120)),
                     exit = fadeOut(tween(180))
