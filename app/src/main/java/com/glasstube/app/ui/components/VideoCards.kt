@@ -108,8 +108,9 @@ fun VideoFeedCard(
                 .aspectRatio(16f / 9f)
                 .background(MonochromeColors.Graphite)
         ) {
-            AsyncImage(
-                model = video.thumbnailUrl,
+            HighResThumbnail(
+                videoUrl = video.url,
+                fallbackThumbnailUrl = video.thumbnailUrl,
                 contentDescription = video.title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
@@ -359,8 +360,8 @@ fun VideoFeedCard(
             }
         }
 
-        // Crisp subtle hairline divider separating feed videos (matching reference feed)
-        HorizontalDivider(thickness = 0.75.dp, color = Color(0xFF1F1F1F))
+        // Crisp darker hairline divider separating feed videos
+        HorizontalDivider(thickness = 0.75.dp, color = Color(0xFF161619))
     }
 }
 
@@ -389,8 +390,9 @@ fun CompactVideoRow(
                 .clip(RoundedCornerShape(10.dp))
                 .background(MonochromeColors.Graphite)
         ) {
-            AsyncImage(
-                model = video.thumbnailUrl,
+            HighResThumbnail(
+                videoUrl = video.url,
+                fallbackThumbnailUrl = video.thumbnailUrl,
                 contentDescription = video.title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()

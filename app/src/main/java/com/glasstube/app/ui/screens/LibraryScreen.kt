@@ -74,6 +74,7 @@ import com.glasstube.app.data.local.DownloadStatus
 import com.glasstube.app.data.local.PlaylistEntity
 import com.glasstube.app.data.local.PlaylistItemEntity
 import com.glasstube.app.data.local.WatchHistoryEntity
+import com.glasstube.app.ui.components.HighResThumbnail
 import com.glasstube.app.ui.theme.GlassActionBox
 import com.glasstube.app.ui.theme.MonochromeColors
 import com.glasstube.app.util.Formatters
@@ -81,11 +82,11 @@ import dev.chrisbanes.haze.HazeState
 import kotlinx.coroutines.launch
 
 private val ProfileCardGradient = Brush.verticalGradient(
-    colors = listOf(Color(0xFF1C1C1E), Color(0xFF111113))
+    colors = listOf(Color(0xFF121215), Color(0xFF09090B))
 )
-private val ProfileBorderColor = Color(0xFF2C2C2E)
+private val ProfileBorderColor = Color(0xFF202024)
 private val ProfilePrimaryPill = Color(0xFFF5F5F7)
-private val ProfileSecondaryPill = Color(0xFF262628)
+private val ProfileSecondaryPill = Color(0xFF1A1A1E)
 
 /**
  * Clean, smooth monochrome Profile / "You" screen matching the Home top bar & bottom dock language.
@@ -157,7 +158,7 @@ fun LibraryScreen(
                         modifier = Modifier
                             .height(40.dp)
                             .clip(RoundedCornerShape(14.dp))
-                            .background(Color(0xFF1C1C1E))
+                            .background(Color(0xFF121215))
                             .border(0.8.dp, ProfileBorderColor, RoundedCornerShape(14.dp))
                             .clickable(onClick = onOpenAccount)
                             .padding(start = 6.dp, end = 10.dp),
@@ -168,7 +169,7 @@ fun LibraryScreen(
                             modifier = Modifier
                                 .size(26.dp)
                                 .clip(CircleShape)
-                                .background(Color(0xFF2C2C2E)),
+                                .background(Color(0xFF202024)),
                             contentAlignment = Alignment.Center
                         ) {
                             if (session.avatarUrl.isNotBlank()) {
@@ -263,7 +264,7 @@ fun LibraryScreen(
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .clip(CircleShape)
-                                    .background(Color(0xFF262628))
+                                    .background(Color(0xFF1A1A1E))
                                     .border(1.2.dp, Color(0xFF3E3E42), CircleShape),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -302,7 +303,7 @@ fun LibraryScreen(
                                         .align(Alignment.BottomEnd)
                                         .size(16.dp)
                                         .clip(CircleShape)
-                                        .background(Color(0xFF1C1C1E))
+                                        .background(Color(0xFF121215))
                                         .padding(2.dp)
                                 ) {
                                     Box(
@@ -339,7 +340,7 @@ fun LibraryScreen(
                                 Box(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(50))
-                                        .background(Color(0xFF262628))
+                                        .background(Color(0xFF1A1A1E))
                                         .padding(horizontal = 8.dp, vertical = 2.dp)
                                 ) {
                                     Text(
@@ -656,7 +657,7 @@ fun LibraryScreen(
                             .fillMaxWidth()
                             .padding(horizontal = 14.dp, vertical = 6.dp)
                             .clip(RoundedCornerShape(14.dp))
-                            .background(Color(0xFF1C1C1E))
+                            .background(Color(0xFF121215))
                             .border(0.8.dp, ProfileBorderColor, RoundedCornerShape(14.dp))
                             .padding(horizontal = 14.dp, vertical = 10.dp)
                     ) {
@@ -730,7 +731,7 @@ private fun ProfileActionChip(
     Row(
         modifier = Modifier
             .clip(RoundedCornerShape(50))
-            .background(Color(0xFF1C1C1E))
+            .background(Color(0xFF121215))
             .border(0.8.dp, ProfileBorderColor, RoundedCornerShape(50))
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 9.dp),
@@ -777,8 +778,9 @@ private fun HistoryCarouselCard(
                 .clip(RoundedCornerShape(12.dp))
                 .background(MonochromeColors.Graphite)
         ) {
-            AsyncImage(
-                model = entry.thumbnailUrl,
+            HighResThumbnail(
+                videoUrl = entry.videoUrl,
+                fallbackThumbnailUrl = entry.thumbnailUrl,
                 contentDescription = entry.title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
@@ -889,7 +891,7 @@ private fun StackedPlaylistRow(
                     .fillMaxWidth()
                     .height(74.dp)
                     .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0xFF1C1C1E))
+                    .background(Color(0xFF121215))
                     .border(0.6.dp, ProfileBorderColor, RoundedCornerShape(12.dp)),
                 contentAlignment = Alignment.Center
             ) {
@@ -970,7 +972,7 @@ private fun DownloadItemRow(
             .fillMaxWidth()
             .padding(horizontal = 14.dp, vertical = 5.dp)
             .clip(RoundedCornerShape(16.dp))
-            .background(Color(0xFF161618))
+            .background(Color(0xFF0E0E11))
             .border(0.8.dp, ProfileBorderColor, RoundedCornerShape(16.dp))
             .clickable(enabled = isReady, onClick = onPlay)
             .padding(10.dp),
@@ -984,8 +986,9 @@ private fun DownloadItemRow(
                 .background(MonochromeColors.Graphite),
             contentAlignment = Alignment.Center
         ) {
-            AsyncImage(
-                model = download.thumbnailUrl,
+            HighResThumbnail(
+                videoUrl = download.videoUrl,
+                fallbackThumbnailUrl = download.thumbnailUrl,
                 contentDescription = download.title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
@@ -1038,7 +1041,7 @@ private fun DownloadItemRow(
                         .height(3.dp)
                         .clip(RoundedCornerShape(50)),
                     color = ProfilePrimaryPill,
-                    trackColor = Color(0xFF2C2C2E)
+                    trackColor = Color(0xFF202024)
                 )
             }
         }
@@ -1088,8 +1091,9 @@ private fun HistoryItemRow(
                 .clip(RoundedCornerShape(10.dp))
                 .background(MonochromeColors.Graphite)
         ) {
-            AsyncImage(
-                model = entry.thumbnailUrl,
+            HighResThumbnail(
+                videoUrl = entry.videoUrl,
+                fallbackThumbnailUrl = entry.thumbnailUrl,
                 contentDescription = entry.title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
@@ -1151,7 +1155,7 @@ private fun EmptyLibraryCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(18.dp))
-            .background(Color(0xFF161618))
+            .background(Color(0xFF0E0E11))
             .border(0.8.dp, ProfileBorderColor, RoundedCornerShape(18.dp))
             .padding(22.dp),
         horizontalAlignment = Alignment.CenterHorizontally

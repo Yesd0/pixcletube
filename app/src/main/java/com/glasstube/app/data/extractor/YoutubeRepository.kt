@@ -697,6 +697,63 @@ class YoutubeRepository(
         }
     }
 
+    /**
+     * Fetches YouTube's "Most Replayed" heatmap markers from watch-page ytInitialData (no API key).
+     * Returns normalized [0f..1f] intensity points, or emptyList if the video has no heatmap.
+     */
+    suspend fun fetchHeatmapMarkers(videoUrl: String): List<Float> = withContext(Dispatchers.IO) {
+        val videoId = ShortsRepository.extractVideoId(videoUrl) ?: return@withContext emptyList()
+        runCatching {
+            val req = Request.Builder()
+                .url("https://www.youtube.com/watch?v=$videoId")
+                .header("User-Agent", OkHttpDownloader.DEFAULT_USER_AGENT)
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .build()
+            val html = HttpClientProvider.sharedClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext emptyList()
+                resp.body?.string().orEmpty()
+            }
+            if (html.isBlank()) return@withContext emptyList()
+
+            val rawScores = ArrayList<Float>(120)
+            // Format A: newer macroMarkersListEntity MARKER_TYPE_HEATMAP markers
+            val entityRegex = Regex(""""intensityScoreNormalized"\s*:\s*([0-9]*\.?[0-9]+)""")
+            val legacyRegex = Regex(""""heatMarkerIntensityScoreNormalized"\s*:\s*([0-9]*\.?[0-9]+)""")
+
+            val heatmapSectionIdx = html.indexOf("MARKER_TYPE_HEATMAP").takeIf { it >= 0 }
+                ?: html.indexOf("\"heatMarkers\"").takeIf { it >= 0 }
+            if (heatmapSectionIdx >= 0) {
+                val endIdx = (heatmapSectionIdx + 60_000).coerceAtMost(html.length)
+                val slice = html.substring(heatmapSectionIdx, endIdx)
+                entityRegex.findAll(slice).take(220).forEach { m ->
+                    m.groupValues[1].toFloatOrNull()?.let { rawScores += it.coerceAtLeast(0f) }
+                }
+            }
+            if (rawScores.size < 8) {
+                rawScores.clear()
+                legacyRegex.findAll(html).take(220).forEach { m ->
+                    m.groupValues[1].toFloatOrNull()?.let { rawScores += it.coerceAtLeast(0f) }
+                }
+            }
+            if (rawScores.size < 8) return@withContext emptyList()
+
+            val maxVal = rawScores.maxOrNull()?.takeIf { it > 0.001f } ?: return@withContext emptyList()
+            val normalized = rawScores.map { (it / maxVal).coerceIn(0f, 1f) }
+
+            // Downsample gracefully to ~100 points for crisp Bezier drawing
+            val targetPoints = 100
+            if (normalized.size <= targetPoints) {
+                normalized
+            } else {
+                List(targetPoints) { i ->
+                    val start = i * normalized.size / targetPoints
+                    val end = ((i + 1) * normalized.size / targetPoints).coerceAtLeast(start + 1)
+                    normalized.subList(start, end.coerceAtMost(normalized.size)).average().toFloat()
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
     suspend fun fetchChannelDetails(channelUrl: String): ChannelDetails = withContext(Dispatchers.IO) {
         ensureInitialized()
         val service = ServiceList.YouTube
@@ -996,7 +1053,20 @@ class YoutubeRepository(
 
     private fun bestImageUrl(images: List<Image>?): String {
         if (images.isNullOrEmpty()) return ""
-        return images.maxByOrNull { it.height }?.url ?: images.first().url.orEmpty()
+        return images.maxByOrNull { img ->
+            val w = img.width.coerceAtLeast(0)
+            val h = img.height.coerceAtLeast(0)
+            val url = img.url.orEmpty().lowercase()
+            val urlBonus = when {
+                "maxresdefault" in url -> 4_000_000L
+                "hq720" in url -> 2_000_000L
+                "sddefault" in url -> 900_000L
+                "hqdefault" in url -> 400_000L
+                "mqdefault" in url -> 100_000L
+                else -> 0L
+            }
+            (w.toLong() * h.toLong()) + urlBonus
+        }?.url ?: images.first().url.orEmpty()
     }
 
     private fun parseResolutionHeight(resolution: String?): Int {

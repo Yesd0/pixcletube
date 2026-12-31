@@ -59,10 +59,10 @@ import com.glasstube.app.ui.theme.MonochromeColors
 import com.glasstube.app.util.Formatters
 
 private val SheetGradient = Brush.verticalGradient(
-    colors = listOf(Color(0xFF1C1C1E), Color(0xFF111113))
+    colors = listOf(Color(0xFF121215), Color(0xFF09090B))
 )
-private val SheetBorderColor = Color(0xFF2C2C2E)
-private val SheetCardBg = Color(0xFF161618)
+private val SheetBorderColor = Color(0xFF202024)
+private val SheetCardBg = Color(0xFF0E0E11)
 
 /**
  * Monochrome bottom sheet opened from any video card's three-dot menu.
@@ -134,8 +134,9 @@ fun VideoOptionsSheet(
                         .clip(RoundedCornerShape(10.dp))
                         .background(MonochromeColors.Graphite)
                 ) {
-                    AsyncImage(
-                        model = video.thumbnailUrl,
+                    HighResThumbnail(
+                        videoUrl = video.url,
+                        fallbackThumbnailUrl = video.thumbnailUrl,
                         contentDescription = video.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
@@ -320,7 +321,7 @@ private fun VideoOptionRow(
             modifier = Modifier
                 .size(34.dp)
                 .clip(CircleShape)
-                .background(if (highlighted) Color(0xFFF5F5F7) else Color(0xFF262628)),
+                .background(if (highlighted) Color(0xFFF5F5F7) else Color(0xFF1A1A1E)),
             contentAlignment = Alignment.Center
         ) {
             Icon(

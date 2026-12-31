@@ -84,6 +84,7 @@ data class HomeUiState(
     val channels: List<ChannelSearchItem> = emptyList(),
     val nextPage: Page? = null,
     val isLoading: Boolean = false,
+    val isRefreshing: Boolean = false,
     val isLoadingMore: Boolean = false,
     val isColdStart: Boolean = true,
     val errorMessage: String? = null
@@ -255,6 +256,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val sessionImpressionIds = HashSet<String>()
 
     private val _isCreatePlaylistOpen = MutableStateFlow(false)
+    private var homeContinuationRound = 0
     val isCreatePlaylistOpen: StateFlow<Boolean> = _isCreatePlaylistOpen.asStateFlow()
 
     val subscriptions: StateFlow<List<SubscriptionEntity>> = database.subscriptionDao()
@@ -821,6 +823,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun selectHomeFilter(filterKey: String) {
         val option = HomeFilterOptions.firstOrNull { it.key == filterKey } ?: HomeFilterOptions.first()
         homeLoadJob?.cancel()
+        homeContinuationRound = 0
         if (option.key == "for_you") {
             lastSeedSignature = null
             _homeState.update { it.copy(activeFilterKey = "for_you", errorMessage = null) }
@@ -831,6 +834,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshHome() {
+        homeContinuationRound = 0
         val key = _homeState.value.activeFilterKey
         if (key == "for_you") {
             viewModelScope.launch {
@@ -841,27 +845,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _homeState.value = HomeUiState(
                         activeFilterKey = "for_you",
                         isColdStart = true,
-                        isLoading = false
+                        isLoading = false,
+                        isRefreshing = false
                     )
                 } else {
-                    loadRecommendedHome(history, searches, subs, forceRefresh = true)
+                    loadRecommendedHome(history, searches, subs, forceRefresh = true, isPullRefresh = true)
                 }
             }
         } else {
             val option = HomeFilterOptions.firstOrNull { it.key == key } ?: HomeFilterOptions[1]
-            loadHomeFilterFeed(option)
+            loadHomeFilterFeed(option, isPullRefresh = true)
         }
     }
 
-    private fun loadHomeFilterFeed(option: HomeFilterOption) {
+    private fun loadHomeFilterFeed(option: HomeFilterOption, isPullRefresh: Boolean = false) {
         homeLoadJob?.cancel()
         homeLoadJob = viewModelScope.launch {
-            _homeState.value = HomeUiState(
-                activeFilterKey = option.key,
-                isLoading = true,
-                isColdStart = false,
-                errorMessage = null
-            )
+            _homeState.update { prev ->
+                if (isPullRefresh && prev.videos.isNotEmpty() && prev.activeFilterKey == option.key) {
+                    prev.copy(isRefreshing = true, errorMessage = null)
+                } else {
+                    HomeUiState(
+                        activeFilterKey = option.key,
+                        isLoading = true,
+                        isRefreshing = isPullRefresh,
+                        isColdStart = false,
+                        errorMessage = null
+                    )
+                }
+            }
             runCatching {
                 when (option.key) {
                     "live" -> repository.fetchLiveStreamsFeed(
@@ -882,6 +894,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     channels = page.channels,
                     nextPage = page.nextPage,
                     isLoading = false,
+                    isRefreshing = false,
                     isColdStart = false,
                     errorMessage = null
                 )
@@ -889,8 +902,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _homeState.update {
                     it.copy(
                         isLoading = false,
+                        isRefreshing = false,
                         isColdStart = false,
-                        errorMessage = err.localizedMessage ?: "Unable to load ${option.label}"
+                        errorMessage = if (it.videos.isEmpty()) err.localizedMessage ?: "Unable to load ${option.label}" else null
                     )
                 }
             }
@@ -899,24 +913,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun loadMoreHome() {
         val state = _homeState.value
-        val page = state.nextPage ?: return
-        if (state.isLoading || state.isLoadingMore || state.activeFilterKey == "for_you") return
-        val option = HomeFilterOptions.firstOrNull { it.key == state.activeFilterKey } ?: return
+        if (state.isLoading || state.isLoadingMore || state.videos.isEmpty()) return
+        val option = HomeFilterOptions.firstOrNull { it.key == state.activeFilterKey } ?: HomeFilterOptions.first()
+        val roundSnapshot = homeContinuationRound
+        homeContinuationRound++
 
         viewModelScope.launch {
             _homeState.update { it.copy(isLoadingMore = true) }
             runCatching {
-                when (option.key) {
-                    "live" -> repository.fetchLiveStreamsFeed(page = page, subscriptions = emptyList())
-                    "trending" -> repository.fetchTrending(page)
-                    else -> {
-                        val query = option.query
-                        if (query == null) repository.fetchTrending(page)
-                        else repository.search(query, page)
+                if (option.key == "for_you") {
+                    val history = database.watchHistoryDao().getAll()
+                    val searches = database.searchHistoryDao().getRecent()
+                    val subs = database.subscriptionDao().getAll()
+                    val excludeUrls = state.videos.mapTo(mutableSetOf()) { it.url }
+                    val moreVideos = recommendationEngine.generateMoreHomeRecommendations(
+                        repository = repository,
+                        watchHistory = history,
+                        searchHistory = searches,
+                        subscriptions = subs,
+                        excludeUrls = excludeUrls,
+                        round = roundSnapshot,
+                        targetCount = 20
+                    )
+                    FeedPage(videos = moreVideos, channels = emptyList(), nextPage = null)
+                } else {
+                    val page = state.nextPage
+                    if (page != null) {
+                        when (option.key) {
+                            "live" -> repository.fetchLiveStreamsFeed(page = page, subscriptions = emptyList())
+                            "trending" -> repository.fetchTrending(page)
+                            else -> {
+                                val query = option.query
+                                if (query == null) repository.fetchTrending(page)
+                                else repository.search(query, page)
+                            }
+                        }
+                    } else {
+                        // Seamless infinite continuation once a chip's primary pages end
+                        val fallbackMods = listOf("latest", "popular", "highlights", "best", "explained", "live", "2026")
+                        val mod = fallbackMods[roundSnapshot % fallbackMods.size]
+                        val baseTopic = option.query ?: when (option.key) {
+                            "live" -> "live stream"
+                            "trending" -> "trending viral"
+                            else -> option.label
+                        }
+                        repository.search("$baseTopic $mod", null)
                     }
                 }
             }.onSuccess { more ->
                 _homeState.update { current ->
+                    if (current.activeFilterKey != option.key) return@update current.copy(isLoadingMore = false)
                     current.copy(
                         videos = (current.videos + more.videos).distinctBy { it.url },
                         channels = (current.channels + more.channels).distinctBy { it.url },
@@ -934,7 +980,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         history: List<WatchHistoryEntity>,
         searches: List<SearchHistoryEntity>,
         subs: List<SubscriptionEntity>,
-        forceRefresh: Boolean = false
+        forceRefresh: Boolean = false,
+        isPullRefresh: Boolean = false
     ) {
         homeLoadJob?.cancel()
         homeLoadJob = viewModelScope.launch {
@@ -942,6 +989,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     activeFilterKey = "for_you",
                     isLoading = it.videos.isEmpty(),
+                    isRefreshing = isPullRefresh,
                     isColdStart = false,
                     errorMessage = null
                 )
@@ -962,6 +1010,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     activeFilterKey = "for_you",
                     videos = videos,
                     isLoading = false,
+                    isRefreshing = false,
                     isColdStart = false,
                     errorMessage = null
                 )
@@ -969,8 +1018,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _homeState.update {
                     it.copy(
                         isLoading = false,
+                        isRefreshing = false,
                         isColdStart = false,
-                        errorMessage = err.localizedMessage ?: "Unable to load recommendations"
+                        errorMessage = if (it.videos.isEmpty()) err.localizedMessage ?: "Unable to load recommendations" else null
                     )
                 }
             }

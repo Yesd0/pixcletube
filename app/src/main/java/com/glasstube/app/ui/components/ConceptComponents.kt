@@ -307,7 +307,7 @@ fun PixcleTubeBrandLogo(
                     lineTo(w * 0.20f, h * 0.90f)
                     close()
                 }
-                drawPath(p, color = Color(0xFF111113), style = Fill)
+                drawPath(p, color = Color(0xFF09090B), style = Fill)
             }
         }
         if (showText) {

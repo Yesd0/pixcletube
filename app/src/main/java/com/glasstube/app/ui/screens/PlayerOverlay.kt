@@ -130,10 +130,15 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Fill
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
@@ -1298,6 +1303,7 @@ private fun PlayerHudOverlay(
         }
 
         val chapters = state.activeVideo?.chapters.orEmpty()
+        val heatmapMarkers = state.activeVideo?.heatmapMarkers.orEmpty()
         val activeChapter = remember(chapters, displayedPosMs) {
             if (chapters.isEmpty()) null
             else chapters.lastOrNull { displayedPosMs >= it.startMs } ?: chapters.first()
@@ -1352,11 +1358,12 @@ private fun PlayerHudOverlay(
                         )
                     }
 
-                    if (!isLive && activeChapter != null) {
+                    // Hide inline chapter pill while scrubbing so it never overlaps the floating preview tooltip
+                    if (!isLive && activeChapter != null && !isScrubbing) {
                         Row(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(50))
-                                .background(Color(0x991C1C1E))
+                                .background(Color(0x99121215))
                                 .border(0.6.dp, Color(0x44FFFFFF), RoundedCornerShape(50))
                                 .clickable(onClick = onOpenChapters)
                                 .padding(horizontal = 8.dp, vertical = 3.dp),
@@ -1372,7 +1379,7 @@ private fun PlayerHudOverlay(
                                 ),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.widthIn(max = 150.dp)
+                                modifier = Modifier.widthIn(max = 160.dp)
                             )
                             Icon(
                                 imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
@@ -1387,7 +1394,7 @@ private fun PlayerHudOverlay(
                     Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(50))
-                            .background(Color(0x99242424))
+                            .background(Color(0xA6141417))
                             .clickable(onClick = onOpenLandscapeUpNext)
                             .padding(horizontal = 12.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1422,6 +1429,7 @@ private fun PlayerHudOverlay(
                 bufferedFraction = bufferedFraction,
                 durationMs = state.durationMs,
                 chapters = if (isLive) emptyList() else chapters,
+                heatmapMarkers = if (isLive) emptyList() else heatmapMarkers,
                 isLive = isLive,
                 isScrubbing = isScrubbing,
                 onScrubChange = onScrubStart,
@@ -1440,6 +1448,7 @@ private fun SegmentedVideoTimeline(
     bufferedFraction: Float,
     durationMs: Long,
     chapters: List<VideoChapter>,
+    heatmapMarkers: List<Float>,
     isLive: Boolean,
     isScrubbing: Boolean,
     onScrubChange: (Float) -> Unit,
@@ -1449,6 +1458,7 @@ private fun SegmentedVideoTimeline(
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     var trackWidthPx by remember { mutableIntStateOf(0) }
+    var tooltipWidthPx by remember { mutableIntStateOf(0) }
     var lastHapticChapterIdx by remember { mutableIntStateOf(-1) }
 
     val activeColor = if (isLive) MonochromeColors.LiveAccent else Color(0xFFFFFFFF)
@@ -1469,6 +1479,11 @@ private fun SegmentedVideoTimeline(
         targetValue = if (isScrubbing) 4.5.dp else 3.dp,
         animationSpec = tween(140),
         label = "timelineInactiveH"
+    )
+    val heatmapHeightDp by animateDpAsState(
+        targetValue = if (isScrubbing) 30.dp else 20.dp,
+        animationSpec = tween(180),
+        label = "heatmapH"
     )
 
     val segments = remember(chapters, durationMs) {
@@ -1538,30 +1553,33 @@ private fun SegmentedVideoTimeline(
             },
         contentAlignment = Alignment.Center
     ) {
-        // Floating preview pill directly above thumb while scrubbing
+        // Floating preview pill safely ABOVE the timestamp row & heatmap (zero overlap!)
         if (isScrubbing && !isLive && durationMs > 0L && trackWidthPx > 0) {
             val thumbXPx = clamped * trackWidthPx
-            val pillHalfPx = with(density) { 64.dp.toPx() }
-            val offsetX = (thumbXPx - pillHalfPx)
-                .coerceIn(0f, (trackWidthPx - pillHalfPx * 2f).coerceAtLeast(0f))
-            val offsetYPx = with(density) { (-38).dp.roundToPx() }
+            val effectiveHalfPx = if (tooltipWidthPx > 0) tooltipWidthPx / 2f else with(density) { 80.dp.toPx() }
+            val offsetX = (thumbXPx - effectiveHalfPx)
+                .coerceIn(0f, (trackWidthPx - effectiveHalfPx * 2f).coerceAtLeast(0f))
+            val extraForHeatmap = if (heatmapMarkers.size >= 8) 26 else 0
+            val offsetYPx = with(density) { (-(56 + extraForHeatmap)).dp.roundToPx() }
             Row(
                 modifier = Modifier
                     .align(Alignment.CenterStart)
+                    .zIndex(10f)
                     .offset { IntOffset(offsetX.roundToInt(), offsetYPx) }
+                    .onSizeChanged { tooltipWidthPx = it.width }
                     .clip(RoundedCornerShape(50))
-                    .background(Color(0xEB1C1C1E))
-                    .border(0.8.dp, Color(0xFF3A3A3E), RoundedCornerShape(50))
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                    .background(Color(0xF5111114))
+                    .border(0.9.dp, Color(0xFF343438), RoundedCornerShape(50))
+                    .padding(horizontal = 12.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
                     text = Formatters.formatMillis(previewMs),
                     style = MaterialTheme.typography.labelSmall.copy(
                         color = Color.White,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 11.sp
+                        fontSize = 11.5.sp
                     ),
                     maxLines = 1,
                     softWrap = false
@@ -1570,14 +1588,74 @@ private fun SegmentedVideoTimeline(
                     Text(
                         text = "• $previewChapterTitle",
                         style = MaterialTheme.typography.labelSmall.copy(
-                            color = Color(0xFFC8C8CC),
-                            fontSize = 10.5.sp
+                            color = Color(0xFFD0D0D6),
+                            fontSize = 11.sp
                         ),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.widthIn(max = 120.dp)
+                        modifier = Modifier.widthIn(max = 180.dp)
                     )
                 }
+            }
+        }
+
+        // Smooth "Most Replayed" cubic Bezier heatmap graph directly above the timeline bar
+        if (heatmapMarkers.size >= 8 && !isLive) {
+            Canvas(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .height(heatmapHeightDp)
+                    .offset(y = (-heatmapHeightDp) + 6.dp)
+            ) {
+                val w = size.width
+                val h = size.height
+                if (w <= 0f || h <= 0f) return@Canvas
+                val pts = heatmapMarkers
+                val n = pts.size
+                val wavePath = Path().apply {
+                    moveTo(0f, h)
+                    val firstY = h * (1f - pts[0].coerceIn(0f, 1f) * 0.92f)
+                    lineTo(0f, firstY)
+                    for (i in 0 until n - 1) {
+                        val x1 = i * w / (n - 1f)
+                        val y1 = h * (1f - pts[i].coerceIn(0f, 1f) * 0.92f)
+                        val x2 = (i + 1) * w / (n - 1f)
+                        val y2 = h * (1f - pts[i + 1].coerceIn(0f, 1f) * 0.92f)
+                        val cx = (x1 + x2) / 2f
+                        cubicTo(cx, y1, cx, y2, x2, y2)
+                    }
+                    lineTo(w, h)
+                    close()
+                }
+                drawPath(
+                    path = wavePath,
+                    brush = Brush.verticalGradient(
+                        colors = listOf(
+                            Color(0x52FFFFFF),
+                            Color(0x1EFFFFFF)
+                        )
+                    ),
+                    style = Fill
+                )
+                // Crisp subtle crest stroke along the top of the curve
+                val crestPath = Path().apply {
+                    val firstY = h * (1f - pts[0].coerceIn(0f, 1f) * 0.92f)
+                    moveTo(0f, firstY)
+                    for (i in 0 until n - 1) {
+                        val x1 = i * w / (n - 1f)
+                        val y1 = h * (1f - pts[i].coerceIn(0f, 1f) * 0.92f)
+                        val x2 = (i + 1) * w / (n - 1f)
+                        val y2 = h * (1f - pts[i + 1].coerceIn(0f, 1f) * 0.92f)
+                        val cx = (x1 + x2) / 2f
+                        cubicTo(cx, y1, cx, y2, x2, y2)
+                    }
+                }
+                drawPath(
+                    path = crestPath,
+                    color = Color(0x88FFFFFF),
+                    style = Stroke(width = 1.dp.toPx(), cap = StrokeCap.Round)
+                )
             }
         }
 
@@ -1704,11 +1782,11 @@ private fun VideoChaptersSheet(
                 .heightIn(max = 460.dp)
                 .clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
                 .background(
-                    Brush.verticalGradient(listOf(Color(0xFF1C1C1E), Color(0xFF111113)))
+                    Brush.verticalGradient(listOf(Color(0xFF121215), Color(0xFF09090B)))
                 )
                 .border(
                     1.dp,
-                    Color(0xFF2C2C2E),
+                    Color(0xFF202024),
                     RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
                 )
                 .clickable(enabled = false, onClick = {})
@@ -1782,7 +1860,7 @@ private fun VideoChaptersSheet(
                 }
             }
 
-            HorizontalDivider(thickness = 0.6.dp, color = Color(0xFF2C2C2E))
+            HorizontalDivider(thickness = 0.6.dp, color = Color(0xFF202024))
 
             LazyColumn(
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
@@ -1807,7 +1885,7 @@ private fun VideoChaptersSheet(
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
-                                .background(if (isCurrent) Color(0xFFF5F5F7) else Color(0xFF262628))
+                                .background(if (isCurrent) Color(0xFFF5F5F7) else Color(0xFF1A1A1E))
                                 .padding(horizontal = 8.dp, vertical = 4.dp)
                         ) {
                             Text(

@@ -105,6 +105,7 @@ data class VideoDetails(
     val audioStreams: List<AudioStreamOption>,
     val relatedVideos: List<VideoItem>,
     val chapters: List<VideoChapter> = emptyList(),
+    val heatmapMarkers: List<Float> = emptyList(),
     val extractedClient: String = "NEWPIPE"
 )
 

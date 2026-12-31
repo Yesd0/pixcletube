@@ -358,8 +358,8 @@ class ShortsRepository(
         if (avatar.isNotBlank() && channelUrl.isNotBlank()) {
             ChannelAvatarCache.put(channelUrl, avatar)
         }
-        val thumb = item.thumbnails.maxByOrNull { it.height }?.url
-            ?: "https://i.ytimg.com/vi/$id/hqdefault.jpg"
+        val thumb = item.thumbnails.maxByOrNull { it.width.coerceAtLeast(0).toLong() * it.height.coerceAtLeast(0).toLong() }?.url
+            ?: "https://i.ytimg.com/vi/$id/maxresdefault.jpg"
         return ShortItem(
             videoId = id,
             watchUrl = "https://www.youtube.com/watch?v=$id",
@@ -663,9 +663,10 @@ class ShortsRepository(
         val channelUrl = if (channelId.isNotBlank()) "https://www.youtube.com/channel/$channelId" else ""
         val thumbArr = details.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
         val thumb = (0 until (thumbArr?.length() ?: 0))
-            .mapNotNull { thumbArr?.optJSONObject(it)?.optString("url") }
-            .lastOrNull()
-            ?: "https://i.ytimg.com/vi/$vid/hqdefault.jpg"
+            .mapNotNull { thumbArr?.optJSONObject(it) }
+            .maxByOrNull { it.optLong("width", 0L) * it.optLong("height", 0L) }
+            ?.optString("url")
+            ?: "https://i.ytimg.com/vi/$vid/maxresdefault.jpg"
         val avatar = if (channelUrl.isNotBlank()) ChannelAvatarCache.get(channelUrl) else ""
 
         val item = ShortItem(

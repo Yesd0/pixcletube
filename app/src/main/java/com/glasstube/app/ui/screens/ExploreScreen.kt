@@ -1,14 +1,27 @@
 package com.glasstube.app.ui.screens
 
 import android.provider.Settings
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -30,6 +43,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Settings
@@ -45,8 +59,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,9 +75,14 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -69,7 +91,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
+import kotlinx.coroutines.launch
 import com.glasstube.app.data.extractor.VideoItem
 import com.glasstube.app.shorts.ShortItem
 import com.glasstube.app.ui.HomeFilterOptions
@@ -86,13 +111,13 @@ import com.glasstube.app.ui.theme.MonochromeGlassPill
 import dev.chrisbanes.haze.HazeState
 
 private val TopBarGradient = Brush.verticalGradient(
-    colors = listOf(Color(0xFF1C1C1E), Color(0xFF111113))
+    colors = listOf(Color(0xFF121215), Color(0xFF09090B))
 )
-private val TopBarBottomFillColor = Color(0xFF111113)
-private val TopBarBottomBorderColor = Color(0xFF2C2C2E)
+private val TopBarBottomFillColor = Color(0xFF09090B)
+private val TopBarBottomBorderColor = Color(0xFF202024)
 private val TopBarChipActiveBg = Color(0xFFF5F5F7)
 private val TopBarChipActiveText = Color(0xFF000000)
-private val TopBarChipInactiveBg = Color(0xFF262628)
+private val TopBarChipInactiveBg = Color(0xFF1A1A1E)
 private val TopBarChipInactiveText = Color(0xFFFFFFFF)
 private val TopBarFlareRadius = 28.dp
 private const val SmoothCornerK = 0.62f
@@ -150,15 +175,76 @@ fun HomeScreen(
     onCommentVideo: ((String) -> Unit)? = null,
     onSaveToPlaylist: ((VideoItem) -> Unit)? = null,
     onMoreVideoClick: ((VideoItem) -> Unit)? = null,
-    onVideosVisible: ((List<VideoItem>) -> Unit)? = null
+    onVideosVisible: ((List<VideoItem>) -> Unit)? = null,
+    isChromeVisible: Boolean = true
 ) {
     val reduceMotion = rememberTopBarReduceMotion()
     val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
     var topBarHeightPx by remember { mutableIntStateOf(0) }
     val measuredTopBarHeight = if (topBarHeightPx > 0) {
         with(density) { topBarHeightPx.toDp() }
     } else {
         topContentPadding + 112.dp
+    }
+
+    // Pull-to-refresh state with rotation tied directly to finger drag distance
+    val pullThresholdPx = with(density) { 84.dp.toPx() }
+    val maxPullPx = with(density) { 148.dp.toPx() }
+    val pullOffset = remember { Animatable(0f) }
+    var armedHapticFired by remember { mutableStateOf(false) }
+
+    LaunchedEffect(state.isRefreshing) {
+        if (!state.isRefreshing && pullOffset.value > 0f) {
+            pullOffset.animateTo(0f, spring(stiffness = 420f, dampingRatio = 0.85f))
+            armedHapticFired = false
+        }
+    }
+
+    val pullNestedScroll = remember(pullThresholdPx, maxPullPx, state.isRefreshing) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && available.y < 0f && pullOffset.value > 0f) {
+                    val consumedY = maxOf(available.y, -pullOffset.value)
+                    scope.launch { pullOffset.snapTo((pullOffset.value + consumedY).coerceAtLeast(0f)) }
+                    return Offset(0f, consumedY)
+                }
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource
+            ): Offset {
+                val atTop = listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
+                if (source == NestedScrollSource.UserInput && available.y > 0f && atTop && !state.isRefreshing) {
+                    val next = (pullOffset.value + available.y * 0.52f).coerceIn(0f, maxPullPx)
+                    if (next >= pullThresholdPx && !armedHapticFired) {
+                        armedHapticFired = true
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    } else if (next < pullThresholdPx) {
+                        armedHapticFired = false
+                    }
+                    scope.launch { pullOffset.snapTo(next) }
+                    return Offset(0f, available.y)
+                }
+                return Offset.Zero
+            }
+
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                if (pullOffset.value >= pullThresholdPx && !state.isRefreshing) {
+                    armedHapticFired = false
+                    pullOffset.animateTo(pullThresholdPx * 0.78f, spring(stiffness = 420f, dampingRatio = 0.82f))
+                    onRefresh()
+                } else if (pullOffset.value > 0f) {
+                    armedHapticFired = false
+                    pullOffset.animateTo(0f, spring(stiffness = 420f, dampingRatio = 0.85f))
+                }
+                return Velocity.Zero
+            }
+        }
     }
 
     val shouldLoadMore by remember {
@@ -169,8 +255,9 @@ fun HomeScreen(
         }
     }
 
-    LaunchedEffect(shouldLoadMore, state.videos.size, state.nextPage, state.isLoading, state.isLoadingMore) {
-        if (shouldLoadMore && state.nextPage != null && !state.isLoading && !state.isLoadingMore) {
+    // Infinite Home scrolling: never stop on nextPage == null
+    LaunchedEffect(shouldLoadMore, state.videos.size, state.isLoading, state.isLoadingMore) {
+        if (shouldLoadMore && state.videos.isNotEmpty() && !state.isLoading && !state.isLoadingMore) {
             onLoadMore()
         }
     }
@@ -194,11 +281,14 @@ fun HomeScreen(
         modifier = modifier
             .fillMaxSize()
             .background(MonochromeColors.Obsidian)
+            .nestedScroll(pullNestedScroll)
     ) {
-        // Feed scrolls cleanly behind the curved pinned top bar and above the bottom dock
+        // Feed scrolls cleanly behind the curved top bar and above the bottom dock
         LazyColumn(
             state = listState,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer { translationY = pullOffset.value * 0.45f },
             contentPadding = PaddingValues(top = measuredTopBarHeight, bottom = bottomContentPadding)
         ) {
             when {
@@ -417,25 +507,76 @@ fun HomeScreen(
             }
         }
 
-        // Permanently pinned curved monochrome top bar (outward-flared smooth 28.dp ears framing the feed)
-        PinnedHomeTopBar(
-            topInsetPadding = topContentPadding,
-            activeFilterKey = state.activeFilterKey,
-            reduceMotion = reduceMotion,
-            hazeState = hazeState,
-            onRefresh = onRefresh,
-            onOpenSearch = onOpenSearch,
-            onOpenSettings = onOpenSettings,
-            onSelectFilter = onSelectFilter,
-            onBodyHeightChanged = { hPx ->
-                if (hPx > 0 && hPx != topBarHeightPx) {
-                    topBarHeightPx = hPx
-                }
-            },
+        // Rotating reload indicator revealed when pulling down at the top of Home
+        val pullFraction = (pullOffset.value / pullThresholdPx).coerceIn(0f, 1.35f)
+        if (pullOffset.value > 2f || state.isRefreshing) {
+            val spinTransition = rememberInfiniteTransition(label = "pullSpin")
+            val spinAngle by spinTransition.animateFloat(
+                initialValue = 0f,
+                targetValue = 360f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 720, easing = LinearEasing),
+                    repeatMode = RepeatMode.Restart
+                ),
+                label = "pullSpinAngle"
+            )
+            val isArmed = pullOffset.value >= pullThresholdPx
+            val effectiveRotation = if (state.isRefreshing) spinAngle else pullFraction * 290f
+            val indicatorY = measuredTopBarHeight + with(density) { (pullOffset.value * 0.55f).toDp() } - 22.dp
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .zIndex(8f)
+                    .padding(top = indicatorY.coerceAtLeast(topContentPadding + 8.dp))
+                    .size(42.dp)
+                    .graphicsLayer {
+                        val s = (0.72f + 0.28f * pullFraction.coerceAtMost(1f))
+                        scaleX = if (state.isRefreshing) 1f else s
+                        scaleY = if (state.isRefreshing) 1f else s
+                        alpha = if (state.isRefreshing) 1f else pullFraction.coerceIn(0f, 1f)
+                    }
+                    .clip(CircleShape)
+                    .background(if (isArmed || state.isRefreshing) Color(0xFFF5F5F7) else Color(0xFF141417))
+                    .border(1.dp, Color(0xFF28282E), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Refresh,
+                    contentDescription = "Pull to refresh",
+                    tint = if (isArmed || state.isRefreshing) Color.Black else Color.White,
+                    modifier = Modifier
+                        .size(22.dp)
+                        .graphicsLayer { rotationZ = effectiveRotation }
+                )
+            }
+        }
+
+        // Curved monochrome top bar smoothly hides when scrolling down and returns when scrolling up
+        AnimatedVisibility(
+            visible = isChromeVisible,
+            enter = if (reduceMotion) fadeIn(snap()) else slideInVertically(tween(240)) { -it } + fadeIn(tween(180)),
+            exit = if (reduceMotion) fadeOut(snap()) else slideOutVertically(tween(220)) { -it } + fadeOut(tween(160)),
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
-        )
+        ) {
+            PinnedHomeTopBar(
+                topInsetPadding = topContentPadding,
+                activeFilterKey = state.activeFilterKey,
+                reduceMotion = reduceMotion,
+                hazeState = hazeState,
+                onRefresh = onRefresh,
+                onOpenSearch = onOpenSearch,
+                onOpenSettings = onOpenSettings,
+                onSelectFilter = onSelectFilter,
+                onBodyHeightChanged = { hPx ->
+                    if (hPx > 0 && hPx != topBarHeightPx) {
+                        topBarHeightPx = hPx
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
     }
 }
 

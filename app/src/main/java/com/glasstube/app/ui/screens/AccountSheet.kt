@@ -86,13 +86,13 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 private val AccountCardGradient = Brush.verticalGradient(
-    colors = listOf(Color(0xFF1C1C1E), Color(0xFF111113))
+    colors = listOf(Color(0xFF121215), Color(0xFF09090B))
 )
-private val AccountSurfaceBg = Color(0xFF161618)
-private val AccountInputBg = Color(0xFF111113)
-private val AccountBorder = Color(0xFF2C2C2E)
+private val AccountSurfaceBg = Color(0xFF0E0E11)
+private val AccountInputBg = Color(0xFF09090B)
+private val AccountBorder = Color(0xFF202024)
 private val AccountPrimaryPill = Color(0xFFF5F5F7)
-private val AccountSecondaryPill = Color(0xFF262628)
+private val AccountSecondaryPill = Color(0xFF1A1A1E)
 
 /**
  * Redesigned, ultra-clean monochrome Accounts & Profiles hub matching the Home top bar and bottom dock.
@@ -233,7 +233,7 @@ fun AccountSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(14.dp))
-                        .background(Color(0xFF1C1C1E))
+                        .background(Color(0xFF121215))
                         .border(0.8.dp, AccountBorder, RoundedCornerShape(14.dp))
                         .padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -272,7 +272,7 @@ fun AccountSheet(
                         modifier = Modifier
                             .fillMaxSize()
                             .clip(CircleShape)
-                            .background(Color(0xFF262628))
+                            .background(Color(0xFF1A1A1E))
                             .border(1.5.dp, Color(0xFF3E3E42), CircleShape),
                         contentAlignment = Alignment.Center
                     ) {
@@ -300,7 +300,7 @@ fun AccountSheet(
                             .size(28.dp)
                             .clip(CircleShape)
                             .background(AccountPrimaryPill)
-                            .border(2.dp, Color(0xFF161618), CircleShape),
+                            .border(2.dp, Color(0xFF0E0E11), CircleShape),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
@@ -1001,7 +1001,7 @@ private fun ProfileAvatarBadge(
             .size(sizeDp.dp)
             .clip(CircleShape)
             .border(1.dp, Color(0xFF3A3A3E), CircleShape)
-            .background(Color(0xFF262628)),
+            .background(Color(0xFF1A1A1E)),
         contentAlignment = Alignment.Center
     ) {
         if (avatarUrl.isNotBlank()) {

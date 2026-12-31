@@ -687,6 +687,124 @@ class RecommendationEngine(context: Context) {
     }
 
     /**
+     * Generates an infinite stream of fresh Home recommendations beyond the initial batch,
+     * rotating through personalized topics, related videos, subscriptions, and discovery categories.
+     */
+    suspend fun generateMoreHomeRecommendations(
+        repository: YoutubeRepository,
+        watchHistory: List<WatchHistoryEntity>,
+        searchHistory: List<SearchHistoryEntity>,
+        subscriptions: List<SubscriptionEntity>,
+        excludeUrls: Set<String>,
+        round: Int,
+        targetCount: Int = 20
+    ): List<VideoItem> = coroutineScope {
+        repository.ensureInitialized()
+        val now = System.currentTimeMillis()
+        val snapshotProfile = getProfileSnapshot()
+        val modifiers = listOf("latest", "popular", "explained", "best", "highlights", "documentary", "review", "2026")
+        val mod = modifiers[round.coerceAtLeast(0) % modifiers.size]
+
+        val coreTopics = buildList {
+            topPersonalizedTopicQueries(8).forEach { q -> add(q) }
+            searchHistory.take(6).map { it.query.trim() }.filter { it.length >= 3 }.forEach { q ->
+                if (none { it.equals(q, ignoreCase = true) }) add(q)
+            }
+        }
+        val extraDiscovery = listOf(
+            "Science & Tech" to "science engineering $mod",
+            "Education" to "history documentary $mod",
+            "Music" to "live music session $mod",
+            "Gaming" to "gaming gameplay $mod",
+            "Sports" to "sports highlights $mod",
+            "Lifestyle" to "travel food vlog $mod",
+            "Comedy" to "comedy standup $mod",
+            "Cinema" to "filmmaking movie essay $mod"
+        )
+
+        val pickedQueries = mutableListOf<Pair<String, String>>()
+        if (coreTopics.isNotEmpty()) {
+            val t1 = coreTopics[(round * 2) % coreTopics.size]
+            pickedQueries += ("interest" to "$t1 $mod")
+            if (coreTopics.size > 1) {
+                val t2 = coreTopics[(round * 2 + 1) % coreTopics.size]
+                pickedQueries += ("interest" to t2)
+            }
+        }
+        val d1 = extraDiscovery[round % extraDiscovery.size]
+        val d2 = extraDiscovery[(round + 3) % extraDiscovery.size]
+        pickedQueries += ("discovery:${d1.first}" to d1.second)
+        pickedQueries += ("discovery:${d2.first}" to d2.second)
+
+        val gate = Semaphore(permits = 4)
+        val jobs = mutableListOf<Deferred<List<RawCandidate>>>()
+        pickedQueries.distinctBy { it.second.lowercase() }.forEach { (srcTag, query) ->
+            val forcedCat = if (srcTag.startsWith("discovery:")) srcTag.removePrefix("discovery:") else ""
+            val src = if (forcedCat.isNotBlank()) "discovery" else "interest"
+            jobs += async(Dispatchers.IO) {
+                gate.withPermit {
+                    runCatching {
+                        repository.search(query, null).videos
+                            .take(12)
+                            .map { it.toRawCandidate(source = src, forcedCategory = forcedCat) }
+                    }.getOrDefault(emptyList())
+                }
+            }
+        }
+
+        // Also seed related videos from rotating watch history items
+        val seedVideo = watchHistory.take(12).getOrNull(round % max(1, minOf(12, watchHistory.size)))
+        if (seedVideo != null) {
+            jobs += async(Dispatchers.IO) {
+                gate.withPermit {
+                    runCatching {
+                        repository.fetchVideoDetails(seedVideo.videoUrl).relatedVideos
+                            .take(10)
+                            .map { it.toRawCandidate(source = "related") }
+                    }.getOrDefault(emptyList())
+                }
+            }
+        }
+
+        if (subscriptions.isNotEmpty() && round % 2 == 0) {
+            val sub = subscriptions[round % subscriptions.size]
+            jobs += async(Dispatchers.IO) {
+                gate.withPermit {
+                    runCatching {
+                        repository.fetchChannelDetails(sub.channelUrl).videos
+                            .drop(2)
+                            .take(8)
+                            .map { it.toRawCandidate(source = "creator") }
+                    }.getOrDefault(emptyList())
+                }
+            }
+        }
+
+        val rawPool = jobs.awaitAll()
+            .flatten()
+            .distinctBy { it.video.url }
+            .filter { it.video.url !in excludeUrls }
+
+        if (rawPool.isEmpty()) return@coroutineScope emptyList()
+
+        val scored = scoreCandidates(rawPool, snapshotProfile, excludeUrls, now)
+        val reranked = rerankFeed(
+            scoredCandidates = scored,
+            profile = snapshotProfile,
+            extraWatchedIds = excludeUrls,
+            targetCount = targetCount
+        )
+        if (reranked.isNotEmpty()) {
+            reranked
+        } else {
+            scored.sortedByDescending { it.breakdown.total }
+                .map { it.video }
+                .filter { it.url !in excludeUrls }
+                .take(targetCount)
+        }
+    }
+
+    /**
      * Cold-start fallback for new users: blends Trending videos with 4 distinct categories,
      * routed through the same diversity re-ranker so no creator or category dominates.
      */

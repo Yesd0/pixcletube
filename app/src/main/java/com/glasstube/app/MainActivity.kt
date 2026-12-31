@@ -85,6 +85,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -92,6 +93,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -331,6 +333,53 @@ private fun GlassTubeRoot(
     val density = LocalDensity.current
     val context = LocalContext.current
     val isImeVisible = WindowInsets.ime.getBottom(density) > 0
+    var isHomeChromeVisible by remember { mutableStateOf(true) }
+
+    // Auto-hide top bar and bottom dock when scrolling down; show again when scrolling up
+    LaunchedEffect(homeListState, selectedTab) {
+        if (selectedTab != AppTab.HOME) {
+            isHomeChromeVisible = true
+            return@LaunchedEffect
+        }
+        var prevIndex = homeListState.firstVisibleItemIndex
+        var prevOffset = homeListState.firstVisibleItemScrollOffset
+        var accumDelta = 0
+        snapshotFlow {
+            homeListState.firstVisibleItemIndex to homeListState.firstVisibleItemScrollOffset
+        }.collect { (index, offset) ->
+            if (index == 0 && offset < 80) {
+                isHomeChromeVisible = true
+                accumDelta = 0
+                prevIndex = index
+                prevOffset = offset
+                return@collect
+            }
+            val dy = when {
+                index > prevIndex -> 120
+                index < prevIndex -> -120
+                else -> offset - prevOffset
+            }
+            prevIndex = index
+            prevOffset = offset
+            if ((dy > 0 && accumDelta < 0) || (dy < 0 && accumDelta > 0)) {
+                accumDelta = 0
+            }
+            accumDelta += dy
+            if (accumDelta > 36) {
+                isHomeChromeVisible = false
+                accumDelta = 0
+            } else if (accumDelta < -24) {
+                isHomeChromeVisible = true
+                accumDelta = 0
+            }
+        }
+    }
+
+    val isHomeScrolledDown by remember {
+        derivedStateOf {
+            homeListState.firstVisibleItemIndex > 0 || homeListState.firstVisibleItemScrollOffset > 24
+        }
+    }
 
     val launchShareIntent: (String, String) -> Unit = { title, url ->
         val shareIntent = Intent(Intent.ACTION_SEND).apply {
@@ -391,9 +440,12 @@ private fun GlassTubeRoot(
             accountState.isYouTubeSignInOpen ||
             shortCommentsUrl != null ||
             isSettingsOpen ||
-            activePlaylist != null
+            activePlaylist != null ||
+            videoOptionsTarget != null ||
+            (selectedTab == AppTab.HOME && isHomeScrolledDown)
     ) {
         when {
+            videoOptionsTarget != null -> viewModel.closeVideoOptions()
             accountState.isYouTubeSignInOpen -> viewModel.closeYouTubeSignIn()
             shortCommentsUrl != null -> viewModel.closeShortComments()
             playerState.isFullscreen -> viewModel.playerManager.setFullscreen(false)
@@ -403,6 +455,10 @@ private fun GlassTubeRoot(
             channelState.isOpen -> viewModel.closeChannel()
             accountState.isOpen -> viewModel.closeAccountSheet()
             searchState.isOpen -> viewModel.closeSearch()
+            selectedTab == AppTab.HOME && isHomeScrolledDown -> {
+                isHomeChromeVisible = true
+                coroutineScope.launch { homeListState.animateScrollToItem(0) }
+            }
         }
     }
 
@@ -457,7 +513,8 @@ private fun GlassTubeRoot(
                         },
                         onSaveToPlaylist = viewModel::openSaveToPlaylist,
                         onMoreVideoClick = viewModel::openVideoOptions,
-                        onVideosVisible = viewModel::recordVisibleImpressions
+                        onVideosVisible = viewModel::recordVisibleImpressions,
+                        isChromeVisible = isHomeChromeVisible
                     )
                 }
 
@@ -538,10 +595,12 @@ private fun GlassTubeRoot(
         }
 
         val isFullModalOpen = isSettingsOpen || accountState.isOpen || activePlaylist != null
+        val hideDockForScroll = selectedTab == AppTab.HOME && !searchState.isOpen && !channelState.isOpen && !isHomeChromeVisible
         val showBottomDock = !accountState.isYouTubeSignInOpen &&
             !playerState.isExpanded &&
             !(searchState.isOpen && isImeVisible) &&
-            !isFullModalOpen
+            !isFullModalOpen &&
+            !hideDockForScroll
         val hasMiniPlayer = playerState.hasActiveSession && !playerState.isExpanded
         val miniPlayerExtraBottom = if (hasMiniPlayer) 46.dp else 0.dp
         val searchBottomPadding = (if (showBottomDock) 84.dp else 0.dp) + miniPlayerExtraBottom
@@ -1138,9 +1197,9 @@ private enum class DockIconType {
 
 private val DockWidthSpringEasing = CubicBezierEasing(0.30f, 1.25f, 0.50f, 1f)
 private val DockGradient = Brush.verticalGradient(
-    colors = listOf(Color(0xFF1C1C1E), Color(0xFF111113))
+    colors = listOf(Color(0xFF121215), Color(0xFF09090B))
 )
-private val DockTopBorderColor = Color(0xFF2C2C2E)
+private val DockTopBorderColor = Color(0xFF202024)
 private val DockInactiveColor = Color(0xFF77777D)
 private val DockActiveBackground = Color(0xFFF5F5F7)
 private val DockActiveForeground = Color(0xFF000000)
@@ -1216,7 +1275,7 @@ private fun MonochromeBottomDock(
                     .height(42.dp)
                     .graphicsLayer { translationY = dragOffsetY.coerceIn(-48f, 0f) }
                     .clip(miniTabShape)
-                    .background(Color(0xFF1C1C1E))
+                    .background(Color(0xFF121215))
                     .drawWithContent {
                         drawContent()
                         val strokePx = 1.dp.toPx()
@@ -1286,7 +1345,7 @@ private fun MonochromeBottomDock(
                             .width(30.dp)
                             .aspectRatio(16f / 9f)
                             .clip(RoundedCornerShape(4.dp))
-                            .background(Color(0xFF111113)),
+                            .background(Color(0xFF09090B)),
                         contentAlignment = Alignment.Center
                     ) {
                         val thumb = playerState.displayThumbnail.ifBlank { playerState.displayChannelAvatar }

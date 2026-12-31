@@ -15,19 +15,19 @@ import androidx.compose.ui.unit.sp
  * subtle slate-blue profile top wash (#121926), crisp #FFFFFF primary, #AAAAAA muted, #FF0033 live/progress red.
  */
 object MonochromeColors {
-    val Obsidian = Color(0xFF0F0F0F)       // Main screen canvas
-    val Charcoal = Color(0xFF161616)       // Subtle section lift
-    val Graphite = Color(0xFF212121)       // Elevated cards, dark pills, menus
-    val Smoke = Color(0xFF272727)          // Active chips, search bar fill
+    val Obsidian = Color(0xFF070709)       // Deeper near-OLED screen canvas
+    val Charcoal = Color(0xFF0D0D10)       // Subtle section lift
+    val Graphite = Color(0xFF141417)       // Elevated cards, dark pills, menus
+    val Smoke = Color(0xFF1C1C20)          // Active chips, search bar fill
     val PureLight = Color(0xFFFFFFFF)      // Primary text & active icons
     val SoftIcePill = Color(0xFFE6ECF8)    // "View channel" soft light pill accent
-    val ProfileGlowTop = Color(0xFF131B2A) // Subtle slate-blue top wash on Profile page
-    val Silver = Color(0xFFAAAAAA)         // Secondary / muted text & inactive icons
-    val Ash = Color(0xFF717171)            // Tertiary metadata & icons
+    val ProfileGlowTop = Color(0xFF0D121C) // Deeper slate-blue top wash
+    val Silver = Color(0xFF9E9EA6)         // Secondary / muted text & inactive icons
+    val Ash = Color(0xFF66666D)            // Tertiary metadata & icons
     val LiveAccent = Color(0xFFFF0033)     // Live badge & video progress red
     val VerifiedBlue = Color(0xFF3EA6FF)   // Verified badge
     val OnlineGreen = Color(0xFF22C55E)    // Online/active dot
-    val BorderHairline = Color(0xFF2E2E2E) // Crisp subtle border
+    val BorderHairline = Color(0xFF1F1F24) // Crisp darker subtle border
     val GlassFillLow = Color(0x1FFFFFFF)
     val GlassFillMid = Color(0x28FFFFFF)
     val GlassFillHigh = Color(0x36FFFFFF)

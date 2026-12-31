@@ -96,6 +96,7 @@ class PlayerManager(
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var pendingMediaItem: Pair<MediaItem, Long>? = null
     private var streamLoadJob: Job? = null
+    private var heatmapLoadJob: Job? = null
     private var progressTickerJob: Job? = null
     private var stallWatchdogJob: Job? = null
     private var networkObserverJob: Job? = null
@@ -571,6 +572,23 @@ class PlayerManager(
                     )
                 }
                 enqueueInController(mediaItem, resumeMs)
+
+                // Fetch YouTube "Most Replayed" heatmap asynchronously so playback starts with 0ms delay
+                if (!details.isLive) {
+                    val activeUrl = details.url
+                    heatmapLoadJob?.cancel()
+                    heatmapLoadJob = scope.launch {
+                        val markers = repository.fetchHeatmapMarkers(activeUrl)
+                        if (markers.isNotEmpty()) {
+                            _uiState.update { st ->
+                                val v = st.activeVideo
+                                if (v != null && v.url == activeUrl) {
+                                    st.copy(activeVideo = v.copy(heatmapMarkers = markers))
+                                } else st
+                            }
+                        }
+                    }
+                }
             }.onFailure { throwable ->
                 _uiState.update {
                     it.copy(
@@ -996,6 +1014,7 @@ class PlayerManager(
     fun release() {
         progressTickerJob?.cancel()
         streamLoadJob?.cancel()
+        heatmapLoadJob?.cancel()
         stallWatchdogJob?.cancel()
         networkObserverJob?.cancel()
         guardianClearJob?.cancel()
