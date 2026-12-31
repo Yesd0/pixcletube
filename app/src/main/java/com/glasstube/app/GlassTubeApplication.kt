@@ -22,6 +22,8 @@ import com.glasstube.app.player.PlayerManager
 import com.glasstube.app.shorts.ShortsRepository
 import com.glasstube.app.ui.components.ThumbnailResolutionCache
 import com.glasstube.app.util.AppCacheManager
+import com.glasstube.app.util.CrashGuard
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -32,11 +34,14 @@ import java.io.File
 /**
  * Application container providing shared database, YouTube extractor repository,
  * local AccountRepository, AppSettingsRepository, Media3 PlayerManager, DownloadCoordinator,
- * and a tightly capped Coil ImageLoader to keep disk and RAM cache lean.
+ * and a safely initialized, tightly capped Coil ImageLoader.
  */
-class GlassTubeApplication : Application(), SingletonImageLoader.Factory {
+class GlassTubeApplication : Application() {
 
-    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val appExceptionHandler = CoroutineExceptionHandler { _, _ -> }
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + appExceptionHandler)
+    @Volatile
+    private var imageLoaderInitialized = false
 
     lateinit var database: GlassTubeDatabase
         private set
@@ -61,7 +66,14 @@ class GlassTubeApplication : Application(), SingletonImageLoader.Factory {
 
     override fun onCreate() {
         super.onCreate()
-        createDownloadNotificationChannel()
+        CrashGuard.install(this)
+        runCatching { createDownloadNotificationChannel() }
+        runCatching {
+            SingletonImageLoader.setSafe { ctx ->
+                imageLoaderInitialized = true
+                buildLeanImageLoader(ctx)
+            }
+        }
         database = GlassTubeDatabase.getInstance(this)
         youtubeRepository = YoutubeRepository().apply { ensureInitialized() }
         recommendationEngine = RecommendationEngine(this)
@@ -70,10 +82,12 @@ class GlassTubeApplication : Application(), SingletonImageLoader.Factory {
         accountRepository = AccountRepository(this)
         youtubeWebRepository = YouTubeWebRepository(this)
         appSettingsRepository = AppSettingsRepository(this)
-        val initialRegion = appSettingsRepository.state.value.contentRegionCode
-        youtubeRepository.setContentRegion(initialRegion)
-        youtubeWebRepository.setContentRegion(initialRegion)
-        shortsRepository.setContentRegion(initialRegion)
+        runCatching {
+            val initialRegion = appSettingsRepository.state.value.contentRegionCode
+            youtubeRepository.setContentRegion(initialRegion)
+            youtubeWebRepository.setContentRegion(initialRegion)
+            shortsRepository.setContentRegion(initialRegion)
+        }
         playerManager = PlayerManager(
             context = this,
             repository = youtubeRepository,
@@ -86,35 +100,46 @@ class GlassTubeApplication : Application(), SingletonImageLoader.Factory {
             downloadDao = database.downloadDao()
         )
         appScope.launch {
-            AppCacheManager.removeOrphanedLegacyCaches(this@GlassTubeApplication)
+            runCatching {
+                AppCacheManager.removeOrphanedLegacyCaches(this@GlassTubeApplication)
+            }
         }
     }
 
-    override fun newImageLoader(context: Context): ImageLoader {
-        return ImageLoader.Builder(context)
-            .memoryCache {
+    private fun buildLeanImageLoader(context: Context): ImageLoader {
+        val builder = ImageLoader.Builder(this)
+        runCatching {
+            builder.memoryCache {
                 MemoryCache.Builder()
-                    .maxSizePercent(context, 0.12)
+                    .maxSizePercent(this, 0.12)
                     .build()
             }
-            .diskCache {
+        }
+        runCatching {
+            val dir = File(cacheDir ?: context.cacheDir, "image_cache")
+            if (!dir.exists()) dir.mkdirs()
+            val okioPath = dir.toOkioPath()
+            builder.diskCache {
                 DiskCache.Builder()
-                    .directory(File(context.cacheDir, "image_cache").toOkioPath())
+                    .directory(okioPath)
                     .maxSizeBytes(32L * 1024L * 1024L)
                     .build()
             }
-            .build()
+        }
+        return runCatching { builder.build() }.getOrElse { ImageLoader.Builder(this).build() }
     }
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
             runCatching {
-                SingletonImageLoader.get(this).memoryCache?.clear()
+                if (imageLoaderInitialized) {
+                    SingletonImageLoader.get(this).memoryCache?.clear()
+                }
             }
-            ThumbnailResolutionCache.clear()
-            ChannelAvatarCache.clear()
-            shortsRepository.clearStreamCache()
+            runCatching { ThumbnailResolutionCache.clear() }
+            runCatching { ChannelAvatarCache.clear() }
+            runCatching { if (::shortsRepository.isInitialized) shortsRepository.clearStreamCache() }
         }
     }
 

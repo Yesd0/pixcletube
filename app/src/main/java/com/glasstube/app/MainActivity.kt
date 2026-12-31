@@ -68,8 +68,10 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.PeopleOutline
@@ -163,6 +165,7 @@ import com.glasstube.app.ui.screens.YouTubeSignInSheet
 import com.glasstube.app.ui.theme.AmbientMonochromeBackdrop
 import com.glasstube.app.ui.theme.GlassTubeTheme
 import com.glasstube.app.ui.theme.MonochromeColors
+import com.glasstube.app.util.CrashGuard
 import com.glasstube.app.util.VideoCode
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -189,7 +192,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         requestNotificationPermissionIfNeeded()
-        viewModel.playerManager.ensureConnected()
+        runCatching { viewModel.playerManager.ensureConnected() }
         handleIncomingVideoIntent(intent)
 
         setContent {
@@ -400,6 +403,7 @@ private fun GlassTubeRoot(
         viewModel.showToast("Copied $code")
     }
     var showStartupSplash by rememberSaveable { mutableStateOf(true) }
+    var lastCrashReport by remember { mutableStateOf(CrashGuard.readLastCrash(context)) }
 
     LaunchedEffect(Unit) {
         if (showStartupSplash) {
@@ -1018,6 +1022,65 @@ private fun GlassTubeRoot(
             PixcleTubeStartupSplash(
                 customIconPath = appSettings.customIconPath,
                 onDismiss = { showStartupSplash = false }
+            )
+        }
+
+        val crashText = lastCrashReport
+        if (!crashText.isNullOrBlank()) {
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = {
+                    CrashGuard.clearLastCrash(context)
+                    lastCrashReport = null
+                },
+                containerColor = Color(0xFF141418),
+                title = {
+                    Text(
+                        text = "Last Crash Log",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(220.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF0A0A0D))
+                            .verticalScroll(rememberScrollState())
+                            .padding(10.dp)
+                    ) {
+                        androidx.compose.foundation.text.selection.SelectionContainer {
+                            Text(
+                                text = crashText,
+                                color = Color(0xFFD0D0D6),
+                                fontSize = 11.sp,
+                                lineHeight = 14.sp
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    androidx.compose.material3.TextButton(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("PixcleTube Crash Log", crashText))
+                            viewModel.showToast("Crash log copied")
+                        }
+                    ) {
+                        Text("Copy", color = Color.White)
+                    }
+                },
+                dismissButton = {
+                    androidx.compose.material3.TextButton(
+                        onClick = {
+                            CrashGuard.clearLastCrash(context)
+                            lastCrashReport = null
+                        }
+                    ) {
+                        Text("Dismiss", color = MonochromeColors.Silver)
+                    }
+                }
             )
         }
     }

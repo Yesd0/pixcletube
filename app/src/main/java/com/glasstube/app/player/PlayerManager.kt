@@ -548,33 +548,40 @@ class PlayerManager(
     }
 
     private fun connectController() {
-        isConnectingController = true
         val oldFuture = controllerFuture
         if (oldFuture != null && !oldFuture.isDone) {
+            isConnectingController = true
             return
         }
-        val token = SessionToken(appContext, ComponentName(appContext, PlaybackService::class.java))
-        val future = MediaController.Builder(appContext, token)
-            .setListener(controllerListener)
-            .buildAsync()
-        controllerFuture = future
-        future.addListener({
+        isConnectingController = true
+        val started = runCatching {
+            val token = SessionToken(appContext, ComponentName(appContext, PlaybackService::class.java))
+            val future = MediaController.Builder(appContext, token)
+                .setListener(controllerListener)
+                .buildAsync()
+            controllerFuture = future
+            future.addListener({
+                isConnectingController = false
+                val controller = runCatching { future.get() }.getOrNull()
+                if (controller == null || !controller.isConnected) {
+                    controllerFuture = null
+                    return@addListener
+                }
+                _controllerFlow.value?.takeIf { it !== controller }?.let { prev ->
+                    runCatching { prev.removeListener(playerListener) }
+                }
+                runCatching { controller.addListener(playerListener) }
+                _controllerFlow.value = controller
+                pendingMediaItem?.let { (item, startPos) ->
+                    pendingMediaItem = null
+                    startMediaItem(controller, item, startPos)
+                }
+            }, ContextCompat.getMainExecutor(appContext))
+        }.isSuccess
+        if (!started) {
             isConnectingController = false
-            val controller = runCatching { future.get() }.getOrNull()
-            if (controller == null || !controller.isConnected) {
-                controllerFuture = null
-                return@addListener
-            }
-            _controllerFlow.value?.takeIf { it !== controller }?.let { prev ->
-                runCatching { prev.removeListener(playerListener) }
-            }
-            controller.addListener(playerListener)
-            _controllerFlow.value = controller
-            pendingMediaItem?.let { (item, startPos) ->
-                pendingMediaItem = null
-                startMediaItem(controller, item, startPos)
-            }
-        }, ContextCompat.getMainExecutor(appContext))
+            controllerFuture = null
+        }
     }
 
     fun playVideo(

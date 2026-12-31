@@ -21,10 +21,12 @@ object AppCacheManager {
     private const val IMAGE_CACHE_DIR = "image_cache"
 
     suspend fun calculateCacheSizeBytes(context: Context): Long = withContext(Dispatchers.IO) {
-        val app = context.applicationContext
-        val internal = dirSizeBytes(app.cacheDir)
-        val external = app.externalCacheDir?.let { dirSizeBytes(it) } ?: 0L
-        internal + external
+        runCatching {
+            val app = context.applicationContext
+            val internal = runCatching { dirSizeBytes(app.cacheDir) }.getOrDefault(0L)
+            val external = runCatching { app.externalCacheDir?.let { dirSizeBytes(it) } ?: 0L }.getOrDefault(0L)
+            internal + external
+        }.getOrDefault(0L)
     }
 
     suspend fun clearTemporaryCache(context: Context): Long = withContext(Dispatchers.IO) {
@@ -43,32 +45,38 @@ object AppCacheManager {
         }
 
         // 3. Clear bounded in-memory lookup caches
-        ThumbnailResolutionCache.clear()
-        ChannelAvatarCache.clear()
-        (app as? GlassTubeApplication)?.shortsRepository?.clearStreamCache()
+        runCatching { ThumbnailResolutionCache.clear() }
+        runCatching { ChannelAvatarCache.clear() }
+        runCatching { (app as? GlassTubeApplication)?.shortsRepository?.clearStreamCache() }
 
         // 4. Delete leftover temp files and orphaned directories inside cacheDir ONLY
-        app.cacheDir.listFiles()?.forEach { child ->
-            if (child.name != SHORTS_CACHE_DIR && child.name != IMAGE_CACHE_DIR) {
-                runCatching { child.deleteRecursively() }
+        runCatching {
+            app.cacheDir?.listFiles()?.forEach { child ->
+                if (child.name != SHORTS_CACHE_DIR && child.name != IMAGE_CACHE_DIR) {
+                    runCatching { child.deleteRecursively() }
+                }
             }
         }
-        app.externalCacheDir?.listFiles()?.forEach { child ->
-            runCatching { child.deleteRecursively() }
+        runCatching {
+            app.externalCacheDir?.listFiles()?.forEach { child ->
+                runCatching { child.deleteRecursively() }
+            }
         }
 
         calculateCacheSizeBytes(app)
     }
 
     suspend fun removeOrphanedLegacyCaches(context: Context) = withContext(Dispatchers.IO) {
-        val orphaned = File(context.applicationContext.cacheDir, ORPHANED_MEDIA_CACHE_DIR)
-        if (orphaned.exists()) {
-            runCatching { orphaned.deleteRecursively() }
-        }
-        // Clean any leftover interrupted export temp MP4s from cacheDir
-        context.applicationContext.cacheDir.listFiles()?.forEach { file ->
-            if (file.isFile && file.name.endsWith("_export.mp4")) {
-                runCatching { file.delete() }
+        runCatching {
+            val root = context.applicationContext.cacheDir ?: return@runCatching
+            val orphaned = File(root, ORPHANED_MEDIA_CACHE_DIR)
+            if (orphaned.exists()) {
+                runCatching { orphaned.deleteRecursively() }
+            }
+            root.listFiles()?.forEach { file ->
+                if (file.isFile && file.name.endsWith("_export.mp4")) {
+                    runCatching { file.delete() }
+                }
             }
         }
     }
