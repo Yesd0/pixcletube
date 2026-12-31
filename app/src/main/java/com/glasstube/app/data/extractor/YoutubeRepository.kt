@@ -360,6 +360,16 @@ class YoutubeRepository(
 
             val resolvedChannelAvatar = bestImageUrl(info.uploaderAvatars)
             ChannelAvatarCache.put(info.uploaderUrl.orEmpty(), resolvedChannelAvatar)
+            val descriptionText = info.description?.content.orEmpty()
+            val chapters = extractChapters(
+                rawSegments = info.streamSegments.orEmpty().mapNotNull { seg ->
+                    val startMs = seg.startTimeSeconds.toLong().coerceAtLeast(0L) * 1000L
+                    val title = seg.title.orEmpty().trim()
+                    if (title.isBlank()) null else VideoChapter(title = title, startMs = startMs)
+                },
+                description = descriptionText,
+                durationSeconds = info.duration
+            )
 
             VideoDetails(
                 url = info.url.ifBlank { normalizedUrl },
@@ -371,7 +381,7 @@ class YoutubeRepository(
                 viewCount = info.viewCount,
                 likeCount = info.likeCount,
                 uploadDate = info.textualUploadDate.orEmpty(),
-                description = info.description?.content.orEmpty(),
+                description = descriptionText,
                 thumbnailUrl = bestImageUrl(info.thumbnails),
                 durationSeconds = info.duration,
                 isLive = isLive,
@@ -380,6 +390,7 @@ class YoutubeRepository(
                 videoStreams = combinedVideoOptions,
                 audioStreams = audioOptions,
                 relatedVideos = related,
+                chapters = chapters,
                 extractedClient = "NEWPIPE"
             )
         }.getOrNull()
@@ -403,6 +414,7 @@ class YoutubeRepository(
                         channelAvatarUrl = vrDetails.channelAvatarUrl.ifBlank { newPipeDetails.channelAvatarUrl },
                         relatedVideos = newPipeDetails.relatedVideos.ifEmpty { vrDetails.relatedVideos },
                         description = vrDetails.description.ifBlank { newPipeDetails.description },
+                        chapters = newPipeDetails.chapters.ifEmpty { vrDetails.chapters },
                         subscriberCount = maxOf(vrDetails.subscriberCount, newPipeDetails.subscriberCount),
                         likeCount = maxOf(vrDetails.likeCount, newPipeDetails.likeCount)
                     )
@@ -419,6 +431,7 @@ class YoutubeRepository(
                         channelAvatarUrl = iosDetails.channelAvatarUrl.ifBlank { newPipeDetails.channelAvatarUrl },
                         relatedVideos = newPipeDetails.relatedVideos.ifEmpty { iosDetails.relatedVideos },
                         description = iosDetails.description.ifBlank { newPipeDetails.description },
+                        chapters = newPipeDetails.chapters.ifEmpty { iosDetails.chapters },
                         subscriberCount = maxOf(iosDetails.subscriberCount, newPipeDetails.subscriberCount),
                         likeCount = maxOf(iosDetails.likeCount, newPipeDetails.likeCount)
                     )
@@ -603,8 +616,85 @@ class YoutubeRepository(
             videoStreams = sortedVideo,
             audioStreams = sortedAudio,
             relatedVideos = emptyList(),
+            chapters = extractChapters(
+                rawSegments = emptyList(),
+                description = details.optString("shortDescription"),
+                durationSeconds = details.optString("lengthSeconds").toLongOrNull() ?: 0L
+            ),
             extractedClient = if (isIos) "IOS" else "ANDROID_VR"
         )
+    }
+
+    private fun extractChapters(
+        rawSegments: List<VideoChapter>,
+        description: String,
+        durationSeconds: Long
+    ): List<VideoChapter> {
+        val durationMs = (durationSeconds.coerceAtLeast(0L)) * 1000L
+        val baseList = if (rawSegments.size >= 2) {
+            rawSegments
+        } else {
+            parseChaptersFromDescription(description)
+        }
+        if (baseList.size < 2) return emptyList()
+
+        val sorted = baseList
+            .distinctBy { it.startMs }
+            .filter { durationMs <= 0L || it.startMs < durationMs }
+            .sortedBy { it.startMs }
+        if (sorted.size < 2) return emptyList()
+
+        val withLeadingZero = if (sorted.first().startMs > 5_000L) {
+            listOf(VideoChapter(title = "Intro", startMs = 0L)) + sorted
+        } else {
+            sorted
+        }
+
+        return withLeadingZero.mapIndexed { idx, ch ->
+            val end = withLeadingZero.getOrNull(idx + 1)?.startMs
+                ?: durationMs.takeIf { it > ch.startMs }
+                ?: (ch.startMs + 60_000L)
+            ch.copy(endMs = end.coerceAtLeast(ch.startMs + 1_000L))
+        }
+    }
+
+    private fun parseChaptersFromDescription(description: String): List<VideoChapter> {
+        if (description.isBlank()) return emptyList()
+        val timeLineRegex = Regex("""^\s*[-•*▸\[]?\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*[\]|–—\-:\s]+\s*(.{1,90}?)\s*$""")
+        val trailingTimeRegex = Regex("""^\s*[-•*]?\s*(.{2,70}?)\s+[-–—|(\[]?\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*[)\]]?\s*$""")
+        val parsed = mutableListOf<VideoChapter>()
+
+        description.lineSequence().take(120).forEach { rawLine ->
+            val line = rawLine.trim()
+            if (line.isBlank()) return@forEach
+            val m1 = timeLineRegex.matchEntire(line)
+            if (m1 != null) {
+                val ms = parseTimestampMs(m1.groupValues[1]) ?: return@forEach
+                val label = m1.groupValues[2].trim().trim('-', '–', '—', ':', '|', ' ')
+                if (label.isNotBlank() && !label.startsWith("http", ignoreCase = true)) {
+                    parsed += VideoChapter(title = label, startMs = ms)
+                }
+                return@forEach
+            }
+            val m2 = trailingTimeRegex.matchEntire(line)
+            if (m2 != null) {
+                val ms = parseTimestampMs(m2.groupValues[2]) ?: return@forEach
+                val label = m2.groupValues[1].trim().trim('-', '–', '—', ':', '|', ' ')
+                if (label.isNotBlank() && !label.startsWith("http", ignoreCase = true) && label.length <= 60) {
+                    parsed += VideoChapter(title = label, startMs = ms)
+                }
+            }
+        }
+        return if (parsed.size >= 2 && parsed.minOf { it.startMs } <= 30_000L) parsed else emptyList()
+    }
+
+    private fun parseTimestampMs(ts: String): Long? {
+        val parts = ts.split(':').mapNotNull { it.toLongOrNull() }
+        return when (parts.size) {
+            2 -> if (parts[1] < 60L) (parts[0] * 60L + parts[1]) * 1000L else null
+            3 -> if (parts[1] < 60L && parts[2] < 60L) (parts[0] * 3600L + parts[1] * 60L + parts[2]) * 1000L else null
+            else -> null
+        }
     }
 
     suspend fun fetchChannelDetails(channelUrl: String): ChannelDetails = withContext(Dispatchers.IO) {

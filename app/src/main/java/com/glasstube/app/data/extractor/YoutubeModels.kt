@@ -79,6 +79,12 @@ data class AudioStreamOption(
         }
 }
 
+data class VideoChapter(
+    val title: String,
+    val startMs: Long,
+    val endMs: Long = 0L
+)
+
 data class VideoDetails(
     val url: String,
     val title: String,
@@ -98,6 +104,7 @@ data class VideoDetails(
     val videoStreams: List<VideoStreamOption>,
     val audioStreams: List<AudioStreamOption>,
     val relatedVideos: List<VideoItem>,
+    val chapters: List<VideoChapter> = emptyList(),
     val extractedClient: String = "NEWPIPE"
 )
 

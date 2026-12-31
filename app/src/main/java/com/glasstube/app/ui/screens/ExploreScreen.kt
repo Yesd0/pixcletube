@@ -148,7 +148,9 @@ fun HomeScreen(
     likedVideoUrls: Set<String> = emptySet(),
     onLikeVideo: ((String) -> Unit)? = null,
     onCommentVideo: ((String) -> Unit)? = null,
-    onSaveToPlaylist: ((VideoItem) -> Unit)? = null
+    onSaveToPlaylist: ((VideoItem) -> Unit)? = null,
+    onMoreVideoClick: ((VideoItem) -> Unit)? = null,
+    onVideosVisible: ((List<VideoItem>) -> Unit)? = null
 ) {
     val reduceMotion = rememberTopBarReduceMotion()
     val density = LocalDensity.current
@@ -170,6 +172,21 @@ fun HomeScreen(
     LaunchedEffect(shouldLoadMore, state.videos.size, state.nextPage, state.isLoading, state.isLoadingMore) {
         if (shouldLoadMore && state.nextPage != null && !state.isLoading && !state.isLoadingMore) {
             onLoadMore()
+        }
+    }
+
+    // Track real visible feed impressions so the 3-unclicked-impression penalty stays accurate
+    val visibleVideoUrls by remember(state.videos) {
+        derivedStateOf {
+            val videoByKey = state.videos.associateBy { "${state.activeFilterKey}_${it.url}" }
+            listState.layoutInfo.visibleItemsInfo.mapNotNull { info ->
+                videoByKey[info.key]
+            }
+        }
+    }
+    LaunchedEffect(visibleVideoUrls) {
+        if (visibleVideoUrls.isNotEmpty() && onVideosVisible != null) {
+            onVideosVisible(visibleVideoUrls)
         }
     }
 
@@ -326,7 +343,8 @@ fun HomeScreen(
                             onChannelClick = { onChannelClick(video.channelUrl) },
                             onLikeClick = onLikeVideo?.let { cb -> { cb(video.url) } },
                             onCommentClick = onCommentVideo?.let { cb -> { cb(video.url) } },
-                            onSaveToPlaylist = onSaveToPlaylist?.let { cb -> { cb(video) } }
+                            onSaveToPlaylist = onSaveToPlaylist?.let { cb -> { cb(video) } },
+                            onMoreClick = onMoreVideoClick?.let { cb -> { cb(video) } }
                         )
                     }
 
@@ -378,7 +396,8 @@ fun HomeScreen(
                             onChannelClick = { onChannelClick(video.channelUrl) },
                             onLikeClick = onLikeVideo?.let { cb -> { cb(video.url) } },
                             onCommentClick = onCommentVideo?.let { cb -> { cb(video.url) } },
-                            onSaveToPlaylist = onSaveToPlaylist?.let { cb -> { cb(video) } }
+                            onSaveToPlaylist = onSaveToPlaylist?.let { cb -> { cb(video) } },
+                            onMoreClick = onMoreVideoClick?.let { cb -> { cb(video) } }
                         )
                     }
 

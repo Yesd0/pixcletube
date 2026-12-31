@@ -10,7 +10,9 @@ import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -26,6 +28,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
@@ -42,13 +45,16 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -56,8 +62,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.BlurOn
@@ -117,6 +125,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -124,16 +133,21 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.media3.common.Player
@@ -146,6 +160,7 @@ import com.glasstube.app.data.account.LiveChatMessage
 import com.glasstube.app.data.account.LiveChatMessageKind
 import com.glasstube.app.data.account.LiveChatMode
 import com.glasstube.app.data.extractor.AudioStreamOption
+import com.glasstube.app.data.extractor.VideoChapter
 import com.glasstube.app.data.extractor.VideoCommentItem
 import com.glasstube.app.data.extractor.VideoDetails
 import com.glasstube.app.data.extractor.VideoItem
@@ -373,12 +388,15 @@ fun ExpandedPlayerScreen(
     onPlayRelated: (String) -> Unit,
     modifier: Modifier = Modifier,
     onRetry: () -> Unit = {},
-    onSaveRelatedToPlaylist: ((VideoItem) -> Unit)? = null
+    onSaveRelatedToPlaylist: ((VideoItem) -> Unit)? = null,
+    onMoreRelatedClick: ((VideoItem) -> Unit)? = null,
+    onShareVideo: ((VideoDetails) -> Unit)? = null
 ) {
     var showControls by remember { mutableStateOf(true) }
     var showUnifiedMenu by remember { mutableStateOf(false) }
     var showDownloadDialog by remember { mutableStateOf(false) }
     var showCastDialog by remember { mutableStateOf(false) }
+    var showChaptersSheet by remember { mutableStateOf(false) }
     var expandDescription by remember { mutableStateOf(false) }
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubPositionFraction by remember { mutableFloatStateOf(0f) }
@@ -868,6 +886,9 @@ fun ExpandedPlayerScreen(
                         onOpenLandscapeUpNext = {
                             showLandscapeUpNext = true
                             showControls = false
+                        },
+                        onOpenChapters = {
+                            showChaptersSheet = true
                         }
                     )
                 }
@@ -962,7 +983,13 @@ fun ExpandedPlayerScreen(
                             onToggleSubscribe = onToggleSubscribe,
                             onOpenChannel = onOpenChannel,
                             onPlayRelated = onPlayRelated,
-                            onSaveRelatedToPlaylist = onSaveRelatedToPlaylist
+                            onSaveRelatedToPlaylist = onSaveRelatedToPlaylist,
+                            onMoreRelatedClick = onMoreRelatedClick,
+                            onShareCurrentVideo = state.activeVideo?.let { details ->
+                                onShareVideo?.let { cb -> { cb(details) } }
+                            },
+                            onOpenChapters = { showChaptersSheet = true },
+                            onSeekTo = onSeekTo
                         )
                     }
                 }
@@ -1042,6 +1069,18 @@ fun ExpandedPlayerScreen(
                 onDownload(active, null, audio, true)
             },
             onDismiss = { showDownloadDialog = false }
+        )
+    }
+
+    val chaptersForSheet = state.activeVideo?.chapters.orEmpty()
+    if (showChaptersSheet && chaptersForSheet.isNotEmpty()) {
+        VideoChaptersSheet(
+            chapters = chaptersForSheet,
+            positionMs = state.positionMs,
+            onSeekToChapter = { startMs ->
+                onSeekTo(startMs)
+            },
+            onDismiss = { showChaptersSheet = false }
         )
     }
 }
@@ -1162,7 +1201,8 @@ private fun PlayerHudOverlay(
     onSkipBack: () -> Unit = {},
     onSkipForward: () -> Unit = {},
     onToggleFullscreen: () -> Unit,
-    onOpenLandscapeUpNext: () -> Unit = {}
+    onOpenLandscapeUpNext: () -> Unit = {},
+    onOpenChapters: () -> Unit = {}
 ) {
     Box(
         modifier = Modifier
@@ -1247,11 +1287,22 @@ private fun PlayerHudOverlay(
             (state.positionMs.toFloat() / state.durationMs.toFloat()).coerceIn(0f, 1f)
         } else 0f
 
+        val bufferedFraction = if (state.durationMs > 0L) {
+            (state.bufferedPositionMs.toFloat() / state.durationMs.toFloat()).coerceIn(0f, 1f)
+        } else 0f
+
         val displayedPosMs = if (isScrubbing) {
             (scrubFraction * state.durationMs).toLong()
         } else {
             state.positionMs
         }
+
+        val chapters = state.activeVideo?.chapters.orEmpty()
+        val activeChapter = remember(chapters, displayedPosMs) {
+            if (chapters.isEmpty()) null
+            else chapters.lastOrNull { displayedPosMs >= it.startMs } ?: chapters.first()
+        }
+        val isLive = state.activeVideo?.isLive == true
 
         Column(
             modifier = Modifier
@@ -1263,34 +1314,73 @@ private fun PlayerHudOverlay(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                val isLive = state.activeVideo?.isLive == true
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    modifier = Modifier.padding(start = 6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(start = 6.dp, end = 6.dp)
                 ) {
                     if (isLive) {
-                        Box(
-                            modifier = Modifier
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(MonochromeColors.LiveAccent)
-                        )
-                        Text(
-                            text = "LIVE",
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                color = MonochromeColors.PureLight,
-                                fontWeight = FontWeight.Bold
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(MonochromeColors.LiveAccent)
                             )
-                        )
+                            Text(
+                                text = "LIVE",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = MonochromeColors.PureLight,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            )
+                        }
                     } else {
                         Text(
                             text = "${Formatters.formatMillis(displayedPosMs)} / ${Formatters.formatMillis(state.durationMs)}",
                             style = MaterialTheme.typography.labelSmall.copy(
                                 color = MonochromeColors.PureLight,
                                 fontWeight = FontWeight.Medium
-                            )
+                            ),
+                            maxLines = 1,
+                            softWrap = false
                         )
+                    }
+
+                    if (!isLive && activeChapter != null) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(Color(0x991C1C1E))
+                                .border(0.6.dp, Color(0x44FFFFFF), RoundedCornerShape(50))
+                                .clickable(onClick = onOpenChapters)
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = activeChapter.title,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = Color(0xFFF5F5F7),
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 11.sp
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.widthIn(max = 150.dp)
+                            )
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                contentDescription = "View chapters",
+                                tint = Color(0xFFD0D0D4),
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
                     }
                 }
                 if (state.isFullscreen && hasRelatedVideos) {
@@ -1318,7 +1408,7 @@ private fun PlayerHudOverlay(
                         )
                     }
                 }
-                IconButton(onClick = onToggleFullscreen) {
+                IconButton(onClick = onToggleFullscreen, modifier = Modifier.size(36.dp)) {
                     Icon(
                         imageVector = if (state.isFullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
                         contentDescription = "Fullscreen",
@@ -1326,17 +1416,437 @@ private fun PlayerHudOverlay(
                     )
                 }
             }
-            Slider(
-                value = currentFraction,
-                onValueChange = onScrubStart,
-                onValueChangeFinished = onScrubEnd,
-                colors = SliderDefaults.colors(
-                    thumbColor = MonochromeColors.LiveAccent,
-                    activeTrackColor = MonochromeColors.LiveAccent,
-                    inactiveTrackColor = Color(0x55FFFFFF)
-                ),
-                modifier = Modifier.height(24.dp)
+
+            SegmentedVideoTimeline(
+                fraction = currentFraction,
+                bufferedFraction = bufferedFraction,
+                durationMs = state.durationMs,
+                chapters = if (isLive) emptyList() else chapters,
+                isLive = isLive,
+                isScrubbing = isScrubbing,
+                onScrubChange = onScrubStart,
+                onScrubEnd = onScrubEnd,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 6.dp)
             )
+        }
+    }
+}
+
+@Composable
+private fun SegmentedVideoTimeline(
+    fraction: Float,
+    bufferedFraction: Float,
+    durationMs: Long,
+    chapters: List<VideoChapter>,
+    isLive: Boolean,
+    isScrubbing: Boolean,
+    onScrubChange: (Float) -> Unit,
+    onScrubEnd: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    var trackWidthPx by remember { mutableIntStateOf(0) }
+    var lastHapticChapterIdx by remember { mutableIntStateOf(-1) }
+
+    val activeColor = if (isLive) MonochromeColors.LiveAccent else Color(0xFFFFFFFF)
+    val bufferedColor = Color(0x5AFFFFFF)
+    val inactiveColor = Color(0x38FFFFFF)
+
+    val thumbRadiusDp by animateDpAsState(
+        targetValue = if (isScrubbing) 8.5.dp else 5.5.dp,
+        animationSpec = tween(140),
+        label = "timelineThumbR"
+    )
+    val activeBarHeightDp by animateDpAsState(
+        targetValue = if (isScrubbing) 6.dp else 4.dp,
+        animationSpec = tween(140),
+        label = "timelineBarH"
+    )
+    val inactiveBarHeightDp by animateDpAsState(
+        targetValue = if (isScrubbing) 4.5.dp else 3.dp,
+        animationSpec = tween(140),
+        label = "timelineInactiveH"
+    )
+
+    val segments = remember(chapters, durationMs) {
+        if (chapters.size >= 2 && durationMs > 0L) {
+            chapters.map { ch ->
+                val s = (ch.startMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+                val e = (ch.endMs.toFloat() / durationMs.toFloat()).coerceIn(s, 1f)
+                Triple(ch, s, e)
+            }
+        } else {
+            emptyList()
+        }
+    }
+
+    val clamped = fraction.coerceIn(0f, 1f)
+    val previewMs = (clamped * durationMs).toLong()
+    val previewChapterTitle = remember(chapters, previewMs) {
+        if (chapters.isEmpty()) null
+        else (chapters.lastOrNull { previewMs >= it.startMs } ?: chapters.first()).title
+    }
+
+    fun updateFractionFromX(xPx: Float) {
+        val w = trackWidthPx.toFloat()
+        if (w <= 0f) return
+        val next = (xPx / w).coerceIn(0f, 1f)
+        if (segments.isNotEmpty() && durationMs > 0L) {
+            val ms = (next * durationMs).toLong()
+            val idx = segments.indexOfLast { ms >= it.first.startMs }.coerceAtLeast(0)
+            if (idx != lastHapticChapterIdx) {
+                lastHapticChapterIdx = idx
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            }
+        }
+        onScrubChange(next)
+    }
+
+    Box(
+        modifier = modifier
+            .height(34.dp)
+            .onSizeChanged { trackWidthPx = it.width }
+            .pointerInput(durationMs, segments.size) {
+                detectTapGestures { offset ->
+                    lastHapticChapterIdx = -1
+                    updateFractionFromX(offset.x)
+                    onScrubEnd()
+                }
+            }
+            .pointerInput(durationMs, segments.size) {
+                detectHorizontalDragGestures(
+                    onDragStart = { offset ->
+                        lastHapticChapterIdx = -1
+                        updateFractionFromX(offset.x)
+                    },
+                    onHorizontalDrag = { change, _ ->
+                        change.consume()
+                        updateFractionFromX(change.position.x)
+                    },
+                    onDragEnd = {
+                        lastHapticChapterIdx = -1
+                        onScrubEnd()
+                    },
+                    onDragCancel = {
+                        lastHapticChapterIdx = -1
+                        onScrubEnd()
+                    }
+                )
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        // Floating preview pill directly above thumb while scrubbing
+        if (isScrubbing && !isLive && durationMs > 0L && trackWidthPx > 0) {
+            val thumbXPx = clamped * trackWidthPx
+            val pillHalfPx = with(density) { 64.dp.toPx() }
+            val offsetX = (thumbXPx - pillHalfPx)
+                .coerceIn(0f, (trackWidthPx - pillHalfPx * 2f).coerceAtLeast(0f))
+            val offsetYPx = with(density) { (-38).dp.roundToPx() }
+            Row(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .offset { IntOffset(offsetX.roundToInt(), offsetYPx) }
+                    .clip(RoundedCornerShape(50))
+                    .background(Color(0xEB1C1C1E))
+                    .border(0.8.dp, Color(0xFF3A3A3E), RoundedCornerShape(50))
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Text(
+                    text = Formatters.formatMillis(previewMs),
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.sp
+                    ),
+                    maxLines = 1,
+                    softWrap = false
+                )
+                if (!previewChapterTitle.isNullOrBlank()) {
+                    Text(
+                        text = "• $previewChapterTitle",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = Color(0xFFC8C8CC),
+                            fontSize = 10.5.sp
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 120.dp)
+                    )
+                }
+            }
+        }
+
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(24.dp)
+        ) {
+            val w = size.width
+            val cy = size.height / 2f
+            val gapPx = 2.5.dp.toPx()
+            val activeHPx = activeBarHeightDp.toPx()
+            val inactiveHPx = inactiveBarHeightDp.toPx()
+            val thumbRPx = thumbRadiusDp.toPx()
+            val bufClamped = bufferedFraction.coerceIn(clamped, 1f)
+
+            if (segments.isEmpty()) {
+                val r = activeHPx / 2f
+                drawRoundRect(
+                    color = inactiveColor,
+                    topLeft = Offset(0f, cy - r),
+                    size = Size(w, activeHPx),
+                    cornerRadius = CornerRadius(r, r)
+                )
+                if (bufClamped > 0f) {
+                    drawRoundRect(
+                        color = bufferedColor,
+                        topLeft = Offset(0f, cy - r),
+                        size = Size(w * bufClamped, activeHPx),
+                        cornerRadius = CornerRadius(r, r)
+                    )
+                }
+                if (clamped > 0f) {
+                    drawRoundRect(
+                        color = activeColor,
+                        topLeft = Offset(0f, cy - r),
+                        size = Size(w * clamped, activeHPx),
+                        cornerRadius = CornerRadius(r, r)
+                    )
+                }
+            } else {
+                segments.forEachIndexed { idx, (_, segStart, segEnd) ->
+                    val rawLeft = segStart * w
+                    val rawRight = segEnd * w
+                    val left = rawLeft + if (idx == 0) 0f else gapPx / 2f
+                    val right = rawRight - if (idx == segments.lastIndex) 0f else gapPx / 2f
+                    val segW = (right - left).coerceAtLeast(2f)
+                    val isActiveSeg = clamped >= segStart && (clamped < segEnd || idx == segments.lastIndex)
+                    val hPx = if (isActiveSeg) activeHPx else inactiveHPx
+                    val r = hPx / 2f
+
+                    drawRoundRect(
+                        color = inactiveColor,
+                        topLeft = Offset(left, cy - r),
+                        size = Size(segW, hPx),
+                        cornerRadius = CornerRadius(r, r)
+                    )
+
+                    if (bufClamped > segStart) {
+                        val bufRight = (bufClamped * w).coerceIn(left, right)
+                        if (bufRight > left) {
+                            drawRoundRect(
+                                color = bufferedColor,
+                                topLeft = Offset(left, cy - r),
+                                size = Size(bufRight - left, hPx),
+                                cornerRadius = CornerRadius(r, r)
+                            )
+                        }
+                    }
+
+                    if (clamped > segStart) {
+                        val playRight = (clamped * w).coerceIn(left, right)
+                        if (playRight > left) {
+                            drawRoundRect(
+                                color = activeColor,
+                                topLeft = Offset(left, cy - r),
+                                size = Size(playRight - left, hPx),
+                                cornerRadius = CornerRadius(r, r)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Scrubber thumb with crisp subtle halo while dragging
+            val thumbX = (clamped * w).coerceIn(thumbRPx, (w - thumbRPx).coerceAtLeast(thumbRPx))
+            if (isScrubbing) {
+                drawCircle(
+                    color = activeColor.copy(alpha = 0.25f),
+                    radius = thumbRPx + 5.dp.toPx(),
+                    center = Offset(thumbX, cy)
+                )
+            }
+            drawCircle(
+                color = activeColor,
+                radius = thumbRPx,
+                center = Offset(thumbX, cy)
+            )
+        }
+    }
+}
+
+@Composable
+private fun VideoChaptersSheet(
+    chapters: List<VideoChapter>,
+    positionMs: Long,
+    onSeekToChapter: (Long) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val activeIdx = remember(chapters, positionMs) {
+        chapters.indexOfLast { positionMs >= it.startMs }.coerceAtLeast(0)
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xB8000000))
+            .clickable(onClick = onDismiss),
+        contentAlignment = Alignment.BottomCenter
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 460.dp)
+                .clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
+                .background(
+                    Brush.verticalGradient(listOf(Color(0xFF1C1C1E), Color(0xFF111113)))
+                )
+                .border(
+                    1.dp,
+                    Color(0xFF2C2C2E),
+                    RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+                )
+                .clickable(enabled = false, onClick = {})
+                .navigationBarsPadding()
+                .padding(top = 12.dp, bottom = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterHorizontally)
+                    .width(38.dp)
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(Color(0xFF48484C))
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Chapters (${chapters.size})",
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold
+                    )
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    IconButton(
+                        enabled = activeIdx > 0,
+                        onClick = {
+                            chapters.getOrNull(activeIdx - 1)?.let { onSeekToChapter(it.startMs) }
+                        },
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.SkipPrevious,
+                            contentDescription = "Previous chapter",
+                            tint = if (activeIdx > 0) Color.White else MonochromeColors.Ash,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    IconButton(
+                        enabled = activeIdx < chapters.lastIndex,
+                        onClick = {
+                            chapters.getOrNull(activeIdx + 1)?.let { onSeekToChapter(it.startMs) }
+                        },
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.SkipNext,
+                            contentDescription = "Next chapter",
+                            tint = if (activeIdx < chapters.lastIndex) Color.White else MonochromeColors.Ash,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Close chapters",
+                            tint = MonochromeColors.Silver,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(thickness = 0.6.dp, color = Color(0xFF2C2C2E))
+
+            LazyColumn(
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                itemsIndexed(chapters, key = { idx, ch -> "ch_${idx}_${ch.startMs}" }) { idx, ch ->
+                    val isCurrent = idx == activeIdx
+                    val segLenMs = (ch.endMs - ch.startMs).coerceAtLeast(0L)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(if (isCurrent) Color(0xFF262629) else Color.Transparent)
+                            .clickable {
+                                onSeekToChapter(ch.startMs)
+                                onDismiss()
+                            }
+                            .padding(horizontal = 12.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (isCurrent) Color(0xFFF5F5F7) else Color(0xFF262628))
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = Formatters.formatMillis(ch.startMs),
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = if (isCurrent) Color.Black else Color(0xFFE0E0E4),
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = ch.title,
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    color = Color.White,
+                                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Medium
+                                ),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (segLenMs > 0L) {
+                                Text(
+                                    text = Formatters.formatMillis(segLenMs),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MonochromeColors.Silver
+                                )
+                            }
+                        }
+                        if (isCurrent) {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = "Current chapter",
+                                tint = Color(0xFFF5F5F7),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1507,7 +2017,11 @@ private fun VideoDetailsBody(
     onToggleSubscribe: (String, String, String, Long) -> Unit,
     onOpenChannel: (String) -> Unit,
     onPlayRelated: (String) -> Unit,
-    onSaveRelatedToPlaylist: ((VideoItem) -> Unit)? = null
+    onSaveRelatedToPlaylist: ((VideoItem) -> Unit)? = null,
+    onMoreRelatedClick: ((VideoItem) -> Unit)? = null,
+    onShareCurrentVideo: (() -> Unit)? = null,
+    onOpenChapters: () -> Unit = {},
+    onSeekTo: (Long) -> Unit = {}
 ) {
     val activeVideo = state.activeVideo
     val offline = state.offlineDownload
@@ -1689,6 +2203,13 @@ private fun VideoDetailsBody(
                                 onClick = onSaveCurrentToPlaylist
                             )
                         }
+                        if (onShareCurrentVideo != null) {
+                            ConceptPlayerAction(
+                                icon = Icons.Outlined.Share,
+                                label = "Share",
+                                onClick = onShareCurrentVideo
+                            )
+                        }
                         ConceptPlayerAction(
                             icon = Icons.Rounded.Tune,
                             label = state.selectedQuality?.qualityLabel ?: "Auto",
@@ -1790,6 +2311,75 @@ private fun VideoDetailsBody(
                 }
             }
 
+            if (activeVideo.chapters.isNotEmpty() && !activeVideo.isLive) {
+                item(key = "chapters_preview_row") {
+                    val currentChapterIdx = activeVideo.chapters
+                        .indexOfLast { state.positionMs >= it.startMs }
+                        .coerceAtLeast(0)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(onClick = onOpenChapters),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Chapters (${activeVideo.chapters.size})",
+                                style = MaterialTheme.typography.titleSmall.copy(
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            )
+                            Text(
+                                text = "View all",
+                                style = MaterialTheme.typography.labelMedium.copy(color = MonochromeColors.Silver)
+                            )
+                        }
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            itemsIndexed(
+                                activeVideo.chapters,
+                                key = { idx, ch -> "player_chip_${idx}_${ch.startMs}" }
+                            ) { idx, ch ->
+                                val isCur = idx == currentChapterIdx
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(if (isCur) Color(0xFFF5F5F7) else Color(0xFF212124))
+                                        .clickable { onSeekTo(ch.startMs) }
+                                        .padding(horizontal = 11.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = Formatters.formatMillis(ch.startMs),
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            color = if (isCur) Color.Black else MonochromeColors.Silver,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    )
+                                    Text(
+                                        text = ch.title,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            color = if (isCur) Color.Black else Color.White,
+                                            fontWeight = FontWeight.Medium
+                                        ),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.widthIn(max = 140.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             if (activeVideo.relatedVideos.isNotEmpty()) {
                 item(key = "related_header") {
                     Text(
@@ -1805,7 +2395,8 @@ private fun VideoDetailsBody(
                         showQuickActions = false,
                         onClick = { onPlayRelated(related.url) },
                         onChannelClick = { onOpenChannel(related.channelUrl) },
-                        onSaveToPlaylist = onSaveRelatedToPlaylist?.let { cb -> { cb(related) } }
+                        onSaveToPlaylist = onSaveRelatedToPlaylist?.let { cb -> { cb(related) } },
+                        onMoreClick = onMoreRelatedClick?.let { cb -> { cb(related) } }
                     )
                 }
             }

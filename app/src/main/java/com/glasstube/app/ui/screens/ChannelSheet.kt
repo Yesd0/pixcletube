@@ -103,6 +103,7 @@ fun ChannelSheet(
     onVideoClick: (String) -> Unit,
     onShortClick: (ShortItem) -> Unit = {},
     onSaveToPlaylist: (VideoItem) -> Unit,
+    onMoreVideoClick: ((VideoItem) -> Unit)? = null,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
     extraBottomPadding: Dp = 0.dp
@@ -478,7 +479,8 @@ fun ChannelSheet(
                                             onVideoClick(video.url)
                                         },
                                         onChannelClick = {},
-                                        onSaveToPlaylist = { onSaveToPlaylist(video) }
+                                        onSaveToPlaylist = { onSaveToPlaylist(video) },
+                                        onMoreClick = onMoreVideoClick?.let { cb -> { cb(video) } }
                                     )
                                 }
                             if (state.isLoadingMore) {
@@ -574,7 +576,40 @@ fun ChannelSheet(
                                         onVideoClick(item.videoUrl)
                                     },
                                     onChannelClick = {},
-                                    onSaveToPlaylist = {}
+                                    onSaveToPlaylist = {
+                                        onSaveToPlaylist(
+                                            VideoItem(
+                                                url = item.videoUrl,
+                                                title = item.title,
+                                                channelName = item.channelName,
+                                                channelUrl = item.channelUrl,
+                                                thumbnailUrl = item.thumbnailUrl,
+                                                channelAvatarUrl = item.channelAvatarUrl,
+                                                durationSeconds = item.durationSeconds,
+                                                viewCount = -1L,
+                                                uploadedText = "History",
+                                                isLive = false
+                                            )
+                                        )
+                                    },
+                                    onMoreClick = onMoreVideoClick?.let { cb ->
+                                        {
+                                            cb(
+                                                VideoItem(
+                                                    url = item.videoUrl,
+                                                    title = item.title,
+                                                    channelName = item.channelName,
+                                                    channelUrl = item.channelUrl,
+                                                    thumbnailUrl = item.thumbnailUrl,
+                                                    channelAvatarUrl = item.channelAvatarUrl,
+                                                    durationSeconds = item.durationSeconds,
+                                                    viewCount = -1L,
+                                                    uploadedText = "History",
+                                                    isLive = false
+                                                )
+                                            )
+                                        }
+                                    }
                                 )
                             }
                         }

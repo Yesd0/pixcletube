@@ -20,6 +20,7 @@ import com.glasstube.app.data.extractor.InteractionType
 import com.glasstube.app.data.extractor.SearchDurationFilter
 import com.glasstube.app.data.extractor.SearchSortFilter
 import com.glasstube.app.data.extractor.SearchTypeFilter
+import com.glasstube.app.data.extractor.TasteSummary
 import com.glasstube.app.data.extractor.VideoCommentItem
 import com.glasstube.app.data.extractor.VideoDetails
 import com.glasstube.app.data.extractor.VideoItem
@@ -241,6 +242,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _playlistPickerVideo = MutableStateFlow<VideoItem?>(null)
     val playlistPickerVideo: StateFlow<VideoItem?> = _playlistPickerVideo.asStateFlow()
+
+    private val _videoOptionsTarget = MutableStateFlow<VideoItem?>(null)
+    val videoOptionsTarget: StateFlow<VideoItem?> = _videoOptionsTarget.asStateFlow()
+
+    private val _feedbackToast = MutableStateFlow<String?>(null)
+    val feedbackToast: StateFlow<String?> = _feedbackToast.asStateFlow()
+    private var feedbackToastJob: Job? = null
+
+    private val _tasteSummary = MutableStateFlow(recommendationEngine.getTasteSummary())
+    val tasteSummary: StateFlow<TasteSummary> = _tasteSummary.asStateFlow()
+    private val sessionImpressionIds = HashSet<String>()
 
     private val _isCreatePlaylistOpen = MutableStateFlow(false)
     val isCreatePlaylistOpen: StateFlow<Boolean> = _isCreatePlaylistOpen.asStateFlow()
@@ -495,6 +507,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _shortCommentsVideoUrl.value = videoUrl
         _commentsState.value = CommentsUiState(videoUrl = videoUrl, isExpanded = true)
         loadVideoComments(videoUrl)
+        findVideoItemByUrl(videoUrl)?.let { v ->
+            recommendationEngine.recordInteraction(
+                type = InteractionType.COMMENT_OPEN,
+                videoId = v.url,
+                title = v.title,
+                channelUrl = v.channelUrl,
+                channelName = v.channelName
+            )
+            refreshTasteSummary()
+        }
     }
 
     fun closeShortComments() {
@@ -572,6 +594,158 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun closeSaveToPlaylist() { _playlistPickerVideo.value = null }
 
+    // --- Three-Dots Video Options & Rich Recommendation Feedback ---
+    fun openVideoOptions(video: VideoItem) {
+        _videoOptionsTarget.value = video
+    }
+
+    fun closeVideoOptions() {
+        _videoOptionsTarget.value = null
+    }
+
+    fun isVideoInterested(videoUrl: String): Boolean = recommendationEngine.isVideoInterested(videoUrl)
+
+    fun isChannelMuted(channelUrl: String, channelName: String): Boolean =
+        recommendationEngine.isChannelMuted(channelUrl, channelName)
+
+    fun markVideoInterested(video: VideoItem) {
+        recommendationEngine.markInterested(video)
+        refreshTasteSummary()
+        showFeedback("Got it! We'll recommend more videos like this.")
+    }
+
+    fun markVideoNotInterested(video: VideoItem) {
+        recommendationEngine.markNotInterested(video)
+        refreshTasteSummary()
+        _homeState.update { state ->
+            state.copy(videos = state.videos.filterNot { it.url == video.url })
+        }
+        _searchState.update { state ->
+            state.copy(
+                rawVideos = state.rawVideos.filterNot { it.url == video.url },
+                videos = state.videos.filterNot { it.url == video.url }
+            )
+        }
+        showFeedback("Removed from recommendations.")
+    }
+
+    fun muteVideoChannel(video: VideoItem) {
+        recommendationEngine.muteChannel(video.channelUrl, video.channelName, video)
+        refreshTasteSummary()
+        val matchKey = video.channelUrl.ifBlank { video.channelName }.trim().lowercase()
+        _homeState.update { state ->
+            state.copy(videos = state.videos.filterNot {
+                it.channelUrl.ifBlank { it.channelName }.trim().lowercase() == matchKey
+            })
+        }
+        _searchState.update { state ->
+            state.copy(
+                rawVideos = state.rawVideos.filterNot {
+                    it.channelUrl.ifBlank { it.channelName }.trim().lowercase() == matchKey
+                },
+                videos = state.videos.filterNot {
+                    it.channelUrl.ifBlank { it.channelName }.trim().lowercase() == matchKey
+                }
+            )
+        }
+        showFeedback("Won't recommend ${video.channelName.ifBlank { "this channel" }}.")
+    }
+
+    fun quickToggleWatchLater(video: VideoItem) {
+        val exists = playlistItems.value.any {
+            it.playlistId == WATCH_LATER_ID && it.videoUrl == video.url
+        }
+        toggleVideoInPlaylist(WATCH_LATER_ID, video)
+        showFeedback(if (exists) "Removed from Watch later." else "Saved to Watch later.")
+    }
+
+    fun quickDownloadVideo(video: VideoItem) {
+        showFeedback("Preparing offline download...")
+        viewModelScope.launch {
+            runCatching {
+                val details = repository.fetchVideoDetails(video.url)
+                val q = details.videoStreams.firstOrNull { it.height in 480..720 }
+                    ?: details.videoStreams.firstOrNull()
+                startDownload(details, q, details.audioStreams.firstOrNull(), audioOnly = false)
+                showFeedback("Download started: ${video.title.take(32)}")
+            }.onFailure {
+                showFeedback("Could not start download right now.")
+            }
+        }
+    }
+
+    fun recordVideoShared(video: VideoItem) {
+        recommendationEngine.recordInteraction(
+            type = InteractionType.SHARE,
+            videoId = video.url,
+            title = video.title,
+            channelUrl = video.channelUrl,
+            channelName = video.channelName
+        )
+        refreshTasteSummary()
+    }
+
+    fun recordVisibleImpressions(videos: List<VideoItem>) {
+        val unseen = videos.filter { it.url.isNotBlank() && sessionImpressionIds.add(it.url) }
+        if (unseen.isEmpty()) return
+        recommendationEngine.recordImpressions(unseen)
+    }
+
+    fun resetTasteProfile() {
+        recommendationEngine.resetTasteProfile()
+        sessionImpressionIds.clear()
+        refreshTasteSummary()
+        showFeedback("Recommendation taste profile reset.")
+    }
+
+    private fun refreshTasteSummary() {
+        _tasteSummary.value = recommendationEngine.getTasteSummary()
+    }
+
+    private fun showFeedback(message: String) {
+        feedbackToastJob?.cancel()
+        _feedbackToast.value = message
+        feedbackToastJob = viewModelScope.launch {
+            delay(2_600L)
+            _feedbackToast.value = null
+        }
+    }
+
+    private fun findVideoItemByUrl(videoUrl: String): VideoItem? {
+        playerManager.uiState.value.activeVideo?.takeIf { it.url == videoUrl }?.let { d ->
+            return VideoItem(
+                url = d.url,
+                title = d.title,
+                channelName = d.channelName,
+                channelUrl = d.channelUrl,
+                thumbnailUrl = d.thumbnailUrl,
+                channelAvatarUrl = d.channelAvatarUrl,
+                durationSeconds = d.durationSeconds,
+                viewCount = d.viewCount,
+                uploadedText = d.uploadDate,
+                isLive = d.isLive
+            )
+        }
+        return _homeState.value.videos.firstOrNull { it.url == videoUrl }
+            ?: _searchState.value.videos.firstOrNull { it.url == videoUrl }
+            ?: _subscriptionsFeedState.value.videos.firstOrNull { it.url == videoUrl }
+            ?: _channelState.value.details?.videos?.firstOrNull { it.url == videoUrl }
+            ?: _shortsState.value.items.firstOrNull { it.watchUrl == videoUrl || it.shortsUrl == videoUrl }?.let { s ->
+                VideoItem(
+                    url = s.watchUrl,
+                    title = s.title,
+                    channelName = s.channelName,
+                    channelUrl = s.channelUrl,
+                    thumbnailUrl = s.thumbnailUrl,
+                    channelAvatarUrl = s.channelAvatarUrl,
+                    durationSeconds = 60L,
+                    viewCount = 0L,
+                    uploadedText = "Short",
+                    isLive = false
+                )
+            }
+    }
+
     fun createPlaylist(name: String, description: String, autoSaveVideo: VideoItem? = null) {
         val cleanName = name.trim()
         if (cleanName.isEmpty()) return
@@ -601,12 +775,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 database.playlistDao().upsertItem(video.toPlaylistItem(playlistId))
                 recommendationEngine.recordInteraction(
-                    type = InteractionType.SHARE,
+                    type = InteractionType.SAVE_PLAYLIST,
                     videoId = video.url,
                     title = video.title,
                     channelUrl = video.channelUrl,
                     channelName = video.channelName
                 )
+                refreshTasteSummary()
             }
             database.playlistDao().touchPlaylist(playlistId)
         }
@@ -1225,6 +1400,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             database.searchHistoryDao().upsert(SearchHistoryEntity(query = trimmed))
             recommendationEngine.recordSearchQuery(trimmed)
+            refreshTasteSummary()
             _searchState.update {
                 it.copy(
                     isOpen = true,
@@ -1495,18 +1671,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val nextLiked = !wasLiked
         _likedVideoUrls.update { set -> if (nextLiked) set + videoUrl else set - videoUrl }
         if (nextLiked) {
-            playerManager.uiState.value.activeVideo
-                ?.takeIf { it.url == videoUrl }
-                ?.let { details ->
+            val activeDetails = playerManager.uiState.value.activeVideo?.takeIf { it.url == videoUrl }
+            if (activeDetails != null) {
+                recommendationEngine.recordInteraction(
+                    type = InteractionType.LIKE,
+                    videoId = activeDetails.url,
+                    title = activeDetails.title,
+                    description = activeDetails.description,
+                    channelUrl = activeDetails.channelUrl,
+                    channelName = activeDetails.channelName
+                )
+            } else {
+                findVideoItemByUrl(videoUrl)?.let { v ->
                     recommendationEngine.recordInteraction(
                         type = InteractionType.LIKE,
-                        videoId = details.url,
-                        title = details.title,
-                        description = details.description,
-                        channelUrl = details.channelUrl,
-                        channelName = details.channelName
+                        videoId = v.url,
+                        title = v.title,
+                        channelUrl = v.channelUrl,
+                        channelName = v.channelName
                     )
                 }
+            }
+            refreshTasteSummary()
         }
         viewModelScope.launch {
             val res = youtubeWebRepository.setLikeStatus(videoUrl, nextLiked)
@@ -1521,6 +1707,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setLiveChatExpanded(expanded: Boolean) {
         val url = _liveChatState.value.videoUrl
         _liveChatState.update { it.copy(isExpanded = expanded, statusMessage = null) }
+        if (expanded && url.isNotBlank()) {
+            findVideoItemByUrl(url)?.let { v ->
+                recommendationEngine.recordInteraction(
+                    type = InteractionType.COMMENT_OPEN,
+                    videoId = v.url,
+                    title = v.title,
+                    channelUrl = v.channelUrl,
+                    channelName = v.channelName
+                )
+                refreshTasteSummary()
+            }
+        }
         if (expanded && url.isNotBlank() && _liveChatState.value.messages.isEmpty()) {
             startLiveChatPolling(url)
         }
@@ -1636,6 +1834,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setCommentsExpanded(expanded: Boolean) {
         _commentsState.update { it.copy(isExpanded = expanded, statusMessage = null) }
         val current = _commentsState.value
+        if (expanded && current.videoUrl.isNotBlank()) {
+            findVideoItemByUrl(current.videoUrl)?.let { v ->
+                recommendationEngine.recordInteraction(
+                    type = InteractionType.COMMENT_OPEN,
+                    videoId = v.url,
+                    title = v.title,
+                    channelUrl = v.channelUrl,
+                    channelName = v.channelName
+                )
+                refreshTasteSummary()
+            }
+        }
         if (expanded && current.videoUrl.isNotBlank() && current.comments.isEmpty() && !current.isLoading) {
             loadVideoComments(current.videoUrl)
         }
@@ -1698,6 +1908,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun playVideo(videoUrl: String) {
+        if (watchHistory.value.any { it.videoUrl == videoUrl }) {
+            findVideoItemByUrl(videoUrl)?.let { v ->
+                recommendationEngine.recordInteraction(
+                    type = InteractionType.REWATCH,
+                    videoId = v.url,
+                    title = v.title,
+                    channelUrl = v.channelUrl,
+                    channelName = v.channelName
+                )
+                refreshTasteSummary()
+            }
+        }
         val defaultAudioOnly = if (playerManager.uiState.value.hasActiveSession) {
             playerManager.uiState.value.isAudioOnly
         } else {
@@ -1727,6 +1949,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             audio = audio ?: details.audioStreams.firstOrNull(),
             audioOnly = audioOnly
         )
+        recommendationEngine.recordInteraction(
+            type = InteractionType.DOWNLOAD,
+            videoId = details.url,
+            title = details.title,
+            description = details.description,
+            channelUrl = details.channelUrl,
+            channelName = details.channelName
+        )
+        refreshTasteSummary()
     }
 
     fun deleteDownload(download: DownloadEntity) {

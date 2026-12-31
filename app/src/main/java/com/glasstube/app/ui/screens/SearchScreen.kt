@@ -114,7 +114,8 @@ fun SearchScreen(
     modifier: Modifier = Modifier,
     extraBottomPadding: Dp = 0.dp,
     hazeSourceState: HazeState? = null,
-    onSaveToPlaylist: ((com.glasstube.app.data.extractor.VideoItem) -> Unit)? = null
+    onSaveToPlaylist: ((com.glasstube.app.data.extractor.VideoItem) -> Unit)? = null,
+    onMoreVideoClick: ((com.glasstube.app.data.extractor.VideoItem) -> Unit)? = null
 ) {
     val focusRequester = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
@@ -477,7 +478,8 @@ fun SearchScreen(
                             video = video,
                             onClick = { onVideoClick(video.url) },
                             onChannelClick = { onChannelClick(video.channelUrl) },
-                            onSaveToPlaylist = onSaveToPlaylist?.let { cb -> { cb(video) } }
+                            onSaveToPlaylist = onSaveToPlaylist?.let { cb -> { cb(video) } },
+                            onMoreClick = onMoreVideoClick?.let { cb -> { cb(video) } }
                         )
                     }
 

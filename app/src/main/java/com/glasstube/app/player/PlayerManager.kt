@@ -49,6 +49,7 @@ data class PlayerUiState(
     val isBuffering: Boolean = false,
     val isLoadingStream: Boolean = false,
     val positionMs: Long = 0L,
+    val bufferedPositionMs: Long = 0L,
     val durationMs: Long = 0L,
     val isExpanded: Boolean = false,
     val isFullscreen: Boolean = false,
@@ -962,8 +963,9 @@ class PlayerManager(
                 val controller = _controllerFlow.value
                 if (controller != null) {
                     val pos = controller.currentPosition.coerceAtLeast(0L)
+                    val buffered = controller.bufferedPosition.coerceAtLeast(pos)
                     val dur = controller.duration.takeIf { it > 0 } ?: _uiState.value.durationMs
-                    _uiState.update { it.copy(positionMs = pos, durationMs = dur) }
+                    _uiState.update { it.copy(positionMs = pos, bufferedPositionMs = buffered, durationMs = dur) }
                     val now = System.currentTimeMillis()
                     if (now - lastPersistedAtMs >= 5_000L) {
                         lastPersistedAtMs = now

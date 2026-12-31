@@ -26,15 +26,31 @@ import kotlin.math.sqrt
  * Interaction types mapped directly to numeric interest-profile weight deltas.
  */
 enum class InteractionType(val weight: Double) {
+    INTERESTED(6.0),            // Explicit "Interested" boost from 3-dots menu
     WATCH_COMPLETE(5.0),        // Watched > 70%
     LIKE(4.0),                  // Liked video
-    SHARE(4.0),                 // Shared / saved video
+    SHARE(4.0),                 // Shared video
+    DOWNLOAD(4.0),              // Downloaded video offline
     SUBSCRIBE(4.0),             // Subscribed to creator
+    SAVE_PLAYLIST(3.5),         // Saved to playlist / Watch later
+    REWATCH(3.0),               // Rewatched video
     WATCH_PARTIAL(2.0),         // Watched 20% to 70%
+    COMMENT_OPEN(1.5),          // Opened comments / live chat
     SKIP(-2.5),                 // Skipped < 15%
     DISMISS(-2.5),              // Explicitly dismissed
-    UNCLICKED_IMPRESSION(-1.5)  // Applied after 3 unclicked impressions
+    UNCLICKED_IMPRESSION(-1.5), // Applied after 3 unclicked impressions
+    NOT_INTERESTED(-8.0),       // Explicit "Not interested" strong penalty
+    MUTE_CHANNEL(-10.0)         // Explicit "Don't recommend channel"
 }
+
+data class TasteSummary(
+    val topCategories: List<String> = emptyList(),
+    val topTopics: List<String> = emptyList(),
+    val interestedCount: Int = 0,
+    val dismissedCount: Int = 0,
+    val mutedChannelsCount: Int = 0,
+    val totalSignals: Int = 0
+)
 
 /**
  * Lightweight metadata representation derived purely from existing video fields.
@@ -84,8 +100,11 @@ data class UserInterestProfile(
     val impressionPenalizedIds: MutableSet<String> = HashSet(),
     val watchedVideoIds: MutableSet<String> = LinkedHashSet(),
     val dismissedVideoIds: MutableSet<String> = HashSet(),
+    val interestedVideoIds: MutableSet<String> = LinkedHashSet(),
+    val mutedChannelKeys: MutableSet<String> = LinkedHashSet(),
     var preferredDurationSec: Double = 600.0,
     var durationSamples: Int = 0,
+    var totalSignalsCount: Int = 0,
     var lastDecayTimestampMs: Long = System.currentTimeMillis()
 )
 
@@ -157,8 +176,20 @@ class RecommendationEngine(context: Context) {
             applyDailyDecayLocked(now)
 
             when (type) {
+                InteractionType.INTERESTED -> {
+                    if (videoId.isNotBlank()) {
+                        profile.interestedVideoIds.add(videoId)
+                        profile.dismissedVideoIds.remove(videoId)
+                        profile.unclickedImpressions.remove(videoId)
+                        profile.impressionPenalizedIds.remove(videoId)
+                    }
+                    val cKey = normalizeCreatorKey(channelUrl, channelName)
+                    if (cKey.isNotBlank()) profile.mutedChannelKeys.remove(cKey)
+                }
+
                 InteractionType.WATCH_COMPLETE,
-                InteractionType.WATCH_PARTIAL -> {
+                InteractionType.WATCH_PARTIAL,
+                InteractionType.REWATCH -> {
                     if (videoId.isNotBlank()) {
                         profile.watchedVideoIds.add(videoId)
                         profile.dismissedVideoIds.remove(videoId)
@@ -168,15 +199,29 @@ class RecommendationEngine(context: Context) {
                 }
 
                 InteractionType.SKIP,
-                InteractionType.DISMISS -> {
+                InteractionType.DISMISS,
+                InteractionType.NOT_INTERESTED -> {
                     if (videoId.isNotBlank()) {
                         profile.dismissedVideoIds.add(videoId)
+                        profile.interestedVideoIds.remove(videoId)
                         profile.unclickedImpressions.remove(videoId)
+                    }
+                }
+
+                InteractionType.MUTE_CHANNEL -> {
+                    val cKey = normalizeCreatorKey(channelUrl, channelName)
+                    if (cKey.isNotBlank()) profile.mutedChannelKeys.add(cKey)
+                    if (videoId.isNotBlank()) {
+                        profile.dismissedVideoIds.add(videoId)
+                        profile.interestedVideoIds.remove(videoId)
                     }
                 }
 
                 InteractionType.LIKE,
                 InteractionType.SHARE,
+                InteractionType.DOWNLOAD,
+                InteractionType.SAVE_PLAYLIST,
+                InteractionType.COMMENT_OPEN,
                 InteractionType.SUBSCRIBE -> {
                     if (videoId.isNotBlank()) {
                         profile.unclickedImpressions.remove(videoId)
@@ -186,6 +231,10 @@ class RecommendationEngine(context: Context) {
                 InteractionType.UNCLICKED_IMPRESSION -> Unit
             }
 
+            if (type != InteractionType.UNCLICKED_IMPRESSION) {
+                profile.totalSignalsCount++
+            }
+
             val delta = type.weight
             applyTagDeltasLocked(extractedTags, delta)
             if (resolvedCategory.isNotBlank() && resolvedCategory != CATEGORY_GENERAL) {
@@ -193,7 +242,13 @@ class RecommendationEngine(context: Context) {
             }
             val cKey = normalizeCreatorKey(channelUrl, channelName)
             if (cKey.isNotBlank()) {
-                val creatorFactor = if (type == InteractionType.SUBSCRIBE) 1.25 else 0.75
+                val creatorFactor = when (type) {
+                    InteractionType.SUBSCRIBE,
+                    InteractionType.MUTE_CHANNEL -> 1.25
+                    InteractionType.INTERESTED -> 1.0
+                    InteractionType.NOT_INTERESTED -> 0.5
+                    else -> 0.75
+                }
                 applyWeightDeltaLocked(profile.creatorWeights, cKey, delta * creatorFactor)
             }
 
@@ -297,6 +352,87 @@ class RecommendationEngine(context: Context) {
             channelUrl = video.channelUrl,
             channelName = video.channelName
         )
+    }
+
+    fun markInterested(video: VideoItem) {
+        recordInteraction(
+            type = InteractionType.INTERESTED,
+            videoId = video.url,
+            title = video.title,
+            channelUrl = video.channelUrl,
+            channelName = video.channelName
+        )
+    }
+
+    fun markNotInterested(video: VideoItem) {
+        recordInteraction(
+            type = InteractionType.NOT_INTERESTED,
+            videoId = video.url,
+            title = video.title,
+            channelUrl = video.channelUrl,
+            channelName = video.channelName
+        )
+    }
+
+    fun muteChannel(channelUrl: String, channelName: String, triggerVideo: VideoItem? = null) {
+        recordInteraction(
+            type = InteractionType.MUTE_CHANNEL,
+            videoId = triggerVideo?.url.orEmpty(),
+            title = triggerVideo?.title ?: channelName,
+            channelUrl = channelUrl,
+            channelName = channelName
+        )
+    }
+
+    fun isVideoInterested(videoUrl: String): Boolean = synchronized(lock) {
+        videoUrl in profile.interestedVideoIds
+    }
+
+    fun isChannelMuted(channelUrl: String, channelName: String): Boolean = synchronized(lock) {
+        val key = normalizeCreatorKey(channelUrl, channelName)
+        key.isNotBlank() && key in profile.mutedChannelKeys
+    }
+
+    fun getTasteSummary(): TasteSummary = synchronized(lock) {
+        val topCats = profile.categoryWeights.entries
+            .filter { it.value > 0.5 && it.key != CATEGORY_GENERAL }
+            .sortedByDescending { it.value }
+            .map { it.key }
+            .take(4)
+        val topTopics = profile.tagWeights.entries
+            .filter { it.value > 0.6 && ' ' !in it.key && it.key.length >= 3 }
+            .sortedByDescending { it.value }
+            .map { it.key }
+            .take(6)
+        TasteSummary(
+            topCategories = topCats,
+            topTopics = topTopics,
+            interestedCount = profile.interestedVideoIds.size,
+            dismissedCount = profile.dismissedVideoIds.size,
+            mutedChannelsCount = profile.mutedChannelKeys.size,
+            totalSignals = profile.totalSignalsCount
+        )
+    }
+
+    fun resetTasteProfile() {
+        synchronized(lock) {
+            profile.tagWeights.clear()
+            profile.categoryWeights.clear()
+            profile.creatorWeights.clear()
+            profile.unclickedImpressions.clear()
+            profile.impressionPenalizedIds.clear()
+            profile.watchedVideoIds.clear()
+            profile.dismissedVideoIds.clear()
+            profile.interestedVideoIds.clear()
+            profile.mutedChannelKeys.clear()
+            profile.preferredDurationSec = 600.0
+            profile.durationSamples = 0
+            profile.totalSignalsCount = 0
+            profile.lastDecayTimestampMs = System.currentTimeMillis()
+            cachedPool = null
+            lastBootstrapSignature = ""
+            persistProfileLocked()
+        }
     }
 
     /**
@@ -452,7 +588,9 @@ class RecommendationEngine(context: Context) {
             unclickedImpressions = LinkedHashMap(profile.unclickedImpressions),
             impressionPenalizedIds = HashSet(profile.impressionPenalizedIds),
             watchedVideoIds = LinkedHashSet(profile.watchedVideoIds),
-            dismissedVideoIds = HashSet(profile.dismissedVideoIds)
+            dismissedVideoIds = HashSet(profile.dismissedVideoIds),
+            interestedVideoIds = LinkedHashSet(profile.interestedVideoIds),
+            mutedChannelKeys = LinkedHashSet(profile.mutedChannelKeys)
         )
     }
 
@@ -859,7 +997,12 @@ class RecommendationEngine(context: Context) {
         val watchedAll = profile.watchedVideoIds + extraWatchedIds
         val pool = scoredCandidates
             .distinctBy { it.video.url }
-            .filter { it.video.url !in watchedAll && it.video.url !in profile.dismissedVideoIds }
+            .filter { sc ->
+                val cKey = normalizeCreatorKey(sc.metadata.channelUrl, sc.metadata.channelName)
+                sc.video.url !in watchedAll &&
+                    sc.video.url !in profile.dismissedVideoIds &&
+                    (cKey.isBlank() || cKey !in profile.mutedChannelKeys)
+            }
             .let { list -> if (preserveOrderWeight) list.toMutableList() else list.sortedByDescending { it.breakdown.total }.toMutableList() }
 
         if (pool.isEmpty()) return emptyList()
@@ -955,7 +1098,12 @@ class RecommendationEngine(context: Context) {
 
         val rawCandidates = rawRelated
             .distinctBy { it.url }
-            .filter { it.url != currentVideo.url }
+            .filter { item ->
+                val cKey = normalizeCreatorKey(item.channelUrl, item.channelName)
+                item.url != currentVideo.url &&
+                    item.url !in snapshotProfile.dismissedVideoIds &&
+                    (cKey.isBlank() || cKey !in snapshotProfile.mutedChannelKeys)
+            }
             .map { it.toRawCandidate(source = "related") }
 
         val scored = scoreCandidates(rawCandidates, snapshotProfile, setOf(currentVideo.url), now)
@@ -1132,6 +1280,14 @@ class RecommendationEngine(context: Context) {
             val first = profile.dismissedVideoIds.firstOrNull() ?: break
             profile.dismissedVideoIds.remove(first)
         }
+        while (profile.interestedVideoIds.size > MAX_INTERESTED_IDS) {
+            val first = profile.interestedVideoIds.firstOrNull() ?: break
+            profile.interestedVideoIds.remove(first)
+        }
+        while (profile.mutedChannelKeys.size > MAX_MUTED_CHANNELS) {
+            val first = profile.mutedChannelKeys.firstOrNull() ?: break
+            profile.mutedChannelKeys.remove(first)
+        }
     }
 
     private fun trimWeightMap(map: MutableMap<String, Double>, maxSize: Int) {
@@ -1179,8 +1335,15 @@ class RecommendationEngine(context: Context) {
                 obj.optJSONArray("dismissed")?.let { arr ->
                     for (i in 0 until arr.length()) profile.dismissedVideoIds.add(arr.optString(i))
                 }
+                obj.optJSONArray("interested")?.let { arr ->
+                    for (i in 0 until arr.length()) profile.interestedVideoIds.add(arr.optString(i))
+                }
+                obj.optJSONArray("mutedChannels")?.let { arr ->
+                    for (i in 0 until arr.length()) profile.mutedChannelKeys.add(arr.optString(i))
+                }
                 profile.preferredDurationSec = obj.optDouble("prefDur", 600.0)
                 profile.durationSamples = obj.optInt("durSamples", 0)
+                profile.totalSignalsCount = obj.optInt("totalSignals", 0)
                 profile.lastDecayTimestampMs = obj.optLong("lastDecayMs", System.currentTimeMillis())
             }
         }
@@ -1196,8 +1359,11 @@ class RecommendationEngine(context: Context) {
                 put("penalized", JSONArray().apply { profile.impressionPenalizedIds.forEach { put(it) } })
                 put("watched", JSONArray().apply { profile.watchedVideoIds.forEach { put(it) } })
                 put("dismissed", JSONArray().apply { profile.dismissedVideoIds.forEach { put(it) } })
+                put("interested", JSONArray().apply { profile.interestedVideoIds.forEach { put(it) } })
+                put("mutedChannels", JSONArray().apply { profile.mutedChannelKeys.forEach { put(it) } })
                 put("prefDur", profile.preferredDurationSec)
                 put("durSamples", profile.durationSamples)
+                put("totalSignals", profile.totalSignalsCount)
                 put("lastDecayMs", profile.lastDecayTimestampMs)
             }
             prefs.edit().putString(KEY_PROFILE_JSON, root.toString()).apply()
@@ -1227,6 +1393,8 @@ class RecommendationEngine(context: Context) {
         private const val MAX_IMPRESSIONS = 500
         private const val MAX_WATCHED_IDS = 1200
         private const val MAX_DISMISSED_IDS = 600
+        private const val MAX_INTERESTED_IDS = 400
+        private const val MAX_MUTED_CHANNELS = 200
 
         private const val CATEGORY_GENERAL = "General"
 

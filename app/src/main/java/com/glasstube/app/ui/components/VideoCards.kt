@@ -74,7 +74,8 @@ fun VideoFeedCard(
     showQuickActions: Boolean = true,
     onLikeClick: (() -> Unit)? = null,
     onCommentClick: (() -> Unit)? = null,
-    onSaveToPlaylist: (() -> Unit)? = null
+    onSaveToPlaylist: (() -> Unit)? = null,
+    onMoreClick: (() -> Unit)? = null
 ) {
     val resolvedAvatar by produceState(
         initialValue = video.channelAvatarUrl.ifBlank { ChannelAvatarCache.get(video.channelUrl) },
@@ -331,25 +332,29 @@ fun VideoFeedCard(
                             )
                         }
                     }
-                    if (onSaveToPlaylist != null) {
-                        IconButton(onClick = onSaveToPlaylist, modifier = Modifier.size(32.dp)) {
+                    val resolvedMore = onMoreClick ?: onSaveToPlaylist
+                    if (resolvedMore != null) {
+                        IconButton(onClick = resolvedMore, modifier = Modifier.size(32.dp)) {
                             Icon(
-                                imageVector = Icons.Rounded.MoreHoriz,
-                                contentDescription = "More",
+                                imageVector = Icons.Rounded.MoreVert,
+                                contentDescription = "More options",
                                 tint = MonochromeColors.Silver,
                                 modifier = Modifier.size(19.dp)
                             )
                         }
                     }
                 }
-            } else if (onSaveToPlaylist != null) {
-                IconButton(onClick = onSaveToPlaylist, modifier = Modifier.size(34.dp)) {
-                    Icon(
-                        imageVector = Icons.Rounded.MoreHoriz,
-                        contentDescription = "Save to playlist",
-                        tint = MonochromeColors.Silver,
-                        modifier = Modifier.size(20.dp)
-                    )
+            } else {
+                val resolvedMore = onMoreClick ?: onSaveToPlaylist
+                if (resolvedMore != null) {
+                    IconButton(onClick = resolvedMore, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.MoreVert,
+                            contentDescription = "More options",
+                            tint = MonochromeColors.Silver,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
             }
         }

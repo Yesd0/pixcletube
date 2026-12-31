@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -12,6 +13,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,20 +34,18 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Login
 import androidx.compose.material.icons.rounded.Logout
-import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SwitchAccount
 import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material3.HorizontalDivider
@@ -63,6 +63,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -72,26 +73,34 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import com.glasstube.app.data.account.AccountSession
 import com.glasstube.app.data.account.YouTubeChannelOption
+import com.glasstube.app.data.extractor.TasteSummary
 import com.glasstube.app.ui.AccountUiState
-import com.glasstube.app.ui.theme.AmbientMonochromeBackdrop
-import com.glasstube.app.ui.theme.FrostedGlassCard
 import com.glasstube.app.ui.theme.MonochromeColors
-import com.glasstube.app.ui.theme.MonochromeGlassPill
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
+private val AccountCardGradient = Brush.verticalGradient(
+    colors = listOf(Color(0xFF1C1C1E), Color(0xFF111113))
+)
+private val AccountSurfaceBg = Color(0xFF161618)
+private val AccountInputBg = Color(0xFF111113)
+private val AccountBorder = Color(0xFF2C2C2E)
+private val AccountPrimaryPill = Color(0xFFF5F5F7)
+private val AccountSecondaryPill = Color(0xFF262628)
+
 /**
- * Authentic YouTube-style Account & Channel Switcher screen with monochrome liquid-glass styling.
- * Keeps edit/create profile forms neatly collapsed until requested so the view stays clean and fluid.
+ * Redesigned, ultra-clean monochrome Accounts & Profiles hub matching the Home top bar and bottom dock.
  */
 @Composable
 fun AccountSheet(
     state: AccountUiState,
+    tasteSummary: TasteSummary = TasteSummary(),
     onOpenYouTubeSignIn: () -> Unit,
     onOpenYouTubeChannelSwitcher: () -> Unit = {},
     onSyncYouTube: () -> Unit,
@@ -102,6 +111,7 @@ fun AccountSheet(
     onCreateProfile: (String, String, String) -> Unit,
     onSwitchProfile: (String) -> Unit,
     onDeleteProfile: (String) -> Unit,
+    onResetTasteProfile: () -> Unit = {},
     onOpenSettings: () -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
@@ -158,596 +168,767 @@ fun AccountSheet(
     val headerName = if (yt.isConnected && yt.displayName.isNotBlank()) yt.displayName else state.session.displayName
     val headerHandle = if (yt.isConnected && yt.handle.isNotBlank()) yt.handle else "@${state.session.username}"
 
-    Box(modifier = modifier.fillMaxSize()) {
-        AmbientMonochromeBackdrop()
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(MonochromeColors.Obsidian)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+    ) {
+        // Minimal Header
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onClose, modifier = Modifier.size(40.dp)) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Close",
+                    tint = Color.White,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+            Text(
+                text = "Accounts",
+                style = MaterialTheme.typography.titleMedium.copy(
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold
+                )
+            )
+            IconButton(
+                onClick = {
+                    onClose()
+                    onOpenSettings()
+                },
+                modifier = Modifier.size(40.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Settings,
+                    contentDescription = "Settings",
+                    tint = Color.White,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+
+        HorizontalDivider(thickness = 0.6.dp, color = AccountBorder)
 
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // Minimal YouTube-style top sheet bar
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            // Animated Status Banner
+            AnimatedVisibility(
+                visible = !state.statusMessage.isNullOrBlank(),
+                enter = expandVertically(tween(200)) + fadeIn(tween(180)),
+                exit = shrinkVertically(tween(180)) + fadeOut(tween(150))
             ) {
-                IconButton(
-                    onClick = onClose,
-                    modifier = Modifier.size(40.dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xFF1C1C1E))
+                        .border(0.8.dp, AccountBorder, RoundedCornerShape(14.dp))
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Close",
-                        tint = MonochromeColors.PureLight,
-                        modifier = Modifier.size(24.dp)
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(AccountPrimaryPill)
                     )
-                }
-                Text(
-                    text = "Accounts",
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
-                )
-                IconButton(
-                    onClick = {
-                        onClose()
-                        onOpenSettings()
-                    },
-                    modifier = Modifier.size(40.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Settings,
-                        contentDescription = "Settings",
-                        tint = MonochromeColors.PureLight,
-                        modifier = Modifier.size(22.dp)
+                    Text(
+                        text = state.statusMessage.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall.copy(color = Color.White)
                     )
                 }
             }
 
-            HorizontalDivider(thickness = 0.6.dp, color = MonochromeColors.SpecularDim)
-
+            // Centered Hero Identity Card with 1-tap photo upload badge
             Column(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(AccountCardGradient)
+                    .border(1.dp, AccountBorder, RoundedCornerShape(24.dp))
+                    .padding(horizontal = 18.dp, vertical = 22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                if (state.statusMessage != null) {
-                    FrostedGlassCard(
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = state.statusMessage,
-                            style = MaterialTheme.typography.bodySmall.copy(color = MonochromeColors.PureLight),
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
-                        )
-                    }
-                }
-
-                // Active Identity Hero Card (mimics YouTube mobile signed-in header)
-                FrostedGlassCard(
-                    shape = RoundedCornerShape(22.dp),
-                    modifier = Modifier.fillMaxWidth()
+                Box(
+                    modifier = Modifier
+                        .size(82.dp)
+                        .clickable { activePhotoPicker.launch("image/*") }
                 ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(CircleShape)
+                            .background(Color(0xFF262628))
+                            .border(1.5.dp, Color(0xFF3E3E42), CircleShape),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .clickable {
-                                    if (yt.isConnected) onOpenYourChannel() else showEditActiveForm = !showEditActiveForm
-                                }
-                                .padding(vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(14.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(58.dp)
-                                    .clip(CircleShape)
-                                    .background(MonochromeColors.Graphite)
-                                    .border(1.2.dp, MonochromeColors.SpecularBright, CircleShape),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                if (headerAvatar.isNotBlank()) {
-                                    AsyncImage(
-                                        model = headerAvatar,
-                                        contentDescription = headerName,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxSize()
-                                    )
-                                } else {
-                                    val ch = headerName.firstOrNull()?.uppercaseChar()?.toString() ?: "P"
-                                    Text(
-                                        text = ch,
-                                        style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold)
-                                    )
-                                }
-                            }
-
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Text(
-                                        text = headerName.ifBlank { "PixcleTube User" },
-                                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    if (yt.isConnected) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.CheckCircle,
-                                            contentDescription = "Connected",
-                                            tint = MonochromeColors.PureLight,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    }
-                                }
-                                Text(
-                                    text = headerHandle,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MonochromeColors.Silver,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                        if (headerAvatar.isNotBlank()) {
+                            AsyncImage(
+                                model = headerAvatar,
+                                contentDescription = headerName,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Text(
+                                text = headerName.firstOrNull()?.uppercaseChar()?.toString() ?: "P",
+                                style = MaterialTheme.typography.headlineMedium.copy(
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold
                                 )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = if (yt.isConnected) "View your channel" else "Local profile • Tap to edit",
-                                    style = MaterialTheme.typography.labelMedium.copy(
-                                        color = MonochromeColors.PureLight.copy(alpha = 0.88f)
-                                    )
-                                )
-                            }
-
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                                contentDescription = null,
-                                tint = MonochromeColors.Silver
                             )
                         }
-
-                        if (!yt.isConnected) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                MonochromeGlassPill(
-                                    label = "Sign in with YouTube",
-                                    icon = Icons.Rounded.Login,
-                                    selected = true,
-                                    onClick = onOpenYouTubeSignIn
-                                )
-                                MonochromeGlassPill(
-                                    label = if (showEditActiveForm) "Hide edit" else "Edit profile",
-                                    icon = Icons.Rounded.Edit,
-                                    onClick = { showEditActiveForm = !showEditActiveForm }
-                                )
-                            }
-                        } else {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                MonochromeGlassPill(
-                                    label = if (state.isConnectingYouTube) "Syncing..." else "Sync",
-                                    icon = Icons.Rounded.Refresh,
-                                    selected = true,
-                                    onClick = { if (!state.isConnectingYouTube) onSyncYouTube() }
-                                )
-                                MonochromeGlassPill(
-                                    label = "Sign out",
-                                    icon = Icons.Rounded.Logout,
-                                    onClick = onDisconnectYouTube
-                                )
-                                MonochromeGlassPill(
-                                    label = "Edit",
-                                    icon = Icons.Rounded.Edit,
-                                    onClick = { showEditActiveForm = !showEditActiveForm }
-                                )
-                            }
-                        }
                     }
-                }
-
-                // YouTube Channel Switcher Group
-                if (yt.isConnected) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = if (yt.availableChannels.size > 1) {
-                                "Your YouTube channels (${yt.availableChannels.size})"
-                            } else {
-                                "YouTube channel"
-                            },
-                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                            color = MonochromeColors.Silver,
-                            modifier = Modifier.padding(horizontal = 4.dp)
-                        )
-
-                        FrostedGlassCard(
-                            shape = RoundedCornerShape(18.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column {
-                                yt.availableChannels.forEachIndexed { idx, channel ->
-                                    val isCurrent = channel.isSelected ||
-                                        (yt.selectedPageId.isNotBlank() && channel.pageId == yt.selectedPageId)
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .background(if (isCurrent) MonochromeColors.GlassFillLow else Color.Transparent)
-                                            .clickable { onSwitchYouTubeChannel(channel) }
-                                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(40.dp)
-                                                .clip(CircleShape)
-                                                .background(MonochromeColors.Graphite)
-                                                .border(
-                                                    width = if (isCurrent) 1.2.dp else 0.7.dp,
-                                                    color = if (isCurrent) MonochromeColors.SpecularBright else MonochromeColors.SpecularDim,
-                                                    shape = CircleShape
-                                                ),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            if (channel.avatarUrl.isNotBlank()) {
-                                                AsyncImage(
-                                                    model = channel.avatarUrl,
-                                                    contentDescription = channel.displayName,
-                                                    contentScale = ContentScale.Crop,
-                                                    modifier = Modifier.fillMaxSize()
-                                                )
-                                            } else {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.AccountCircle,
-                                                    contentDescription = null,
-                                                    tint = MonochromeColors.PureLight,
-                                                    modifier = Modifier.size(24.dp)
-                                                )
-                                            }
-                                        }
-                                        Spacer(modifier = Modifier.width(12.dp))
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = channel.displayName,
-                                                style = MaterialTheme.typography.titleSmall.copy(
-                                                    fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium
-                                                ),
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                            if (channel.handle.isNotBlank()) {
-                                                Text(
-                                                    text = channel.handle,
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MonochromeColors.Silver,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
-                                        }
-                                        if (isCurrent) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Check,
-                                                contentDescription = "Active channel",
-                                                tint = MonochromeColors.PureLight,
-                                                modifier = Modifier.size(20.dp)
-                                            )
-                                        }
-                                    }
-                                    if (idx < yt.availableChannels.lastIndex) {
-                                        HorizontalDivider(
-                                            thickness = 0.6.dp,
-                                            color = MonochromeColors.SpecularDim,
-                                            modifier = Modifier.padding(horizontal = 14.dp)
-                                        )
-                                    }
-                                }
-
-                                HorizontalDivider(thickness = 0.6.dp, color = MonochromeColors.SpecularDim)
-                                AccountMenuRow(
-                                    icon = Icons.Rounded.SwitchAccount,
-                                    title = "Find or switch all YouTube channels",
-                                    subtitle = "Refresh brand & secondary channels",
-                                    onClick = onOpenYouTubeChannelSwitcher
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Local Profiles Switcher (clean grouped list + collapsible Create/Edit drawers)
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(
+                    // Clean camera badge
+                    Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 4.dp),
+                            .align(Alignment.BottomEnd)
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(AccountPrimaryPill)
+                            .border(2.dp, Color(0xFF161618), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CameraAlt,
+                            contentDescription = "Change photo",
+                            tint = Color.Black,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                }
+
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = headerName.ifBlank { "PixcleTube User" },
+                        style = MaterialTheme.typography.headlineSmall.copy(
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = headerHandle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MonochromeColors.Silver,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                // Clean connection badge
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(Color(0xFF242428))
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(if (yt.isConnected) MonochromeColors.OnlineGreen else MonochromeColors.Silver)
+                    )
+                    Text(
+                        text = if (yt.isConnected) "YouTube connected" else "Stored on this device",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = if (yt.isConnected) Color.White else MonochromeColors.Silver,
+                            fontWeight = FontWeight.Medium
+                        )
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(4.dp))
+
+                // Spacious 2-button primary action row
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (!yt.isConnected) {
+                        AccountActionButton(
+                            label = "Sign in",
+                            icon = Icons.Rounded.Login,
+                            primary = true,
+                            onClick = onOpenYouTubeSignIn,
+                            modifier = Modifier.weight(1f)
+                        )
+                        AccountActionButton(
+                            label = if (showEditActiveForm) "Done" else "Edit profile",
+                            icon = Icons.Rounded.Edit,
+                            primary = false,
+                            onClick = {
+                                showNewForm = false
+                                showEditActiveForm = !showEditActiveForm
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    } else {
+                        AccountActionButton(
+                            label = "View channel",
+                            icon = Icons.Rounded.Tv,
+                            primary = true,
+                            onClick = onOpenYourChannel,
+                            modifier = Modifier.weight(1f)
+                        )
+                        AccountActionButton(
+                            label = if (state.isConnectingYouTube) "Syncing..." else "Sync now",
+                            icon = Icons.Rounded.Refresh,
+                            primary = false,
+                            onClick = { if (!state.isConnectingYouTube) onSyncYouTube() },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+
+            // Collapsible Inline Edit Profile Card
+            AnimatedVisibility(
+                visible = showEditActiveForm,
+                enter = expandVertically(tween(240)) + fadeIn(tween(200)),
+                exit = shrinkVertically(tween(200)) + fadeOut(tween(150))
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(AccountSurfaceBg)
+                        .border(0.8.dp, AccountBorder, RoundedCornerShape(20.dp))
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "Device profiles (${state.profiles.size})",
-                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                            color = MonochromeColors.Silver
+                            text = "Edit profile",
+                            style = MaterialTheme.typography.titleSmall.copy(color = Color.White, fontWeight = FontWeight.Bold)
                         )
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .clickable { showNewForm = !showNewForm }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(
-                                imageVector = if (showNewForm) Icons.Rounded.Close else Icons.Rounded.Add,
-                                contentDescription = null,
-                                tint = MonochromeColors.PureLight,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                                text = if (showNewForm) "Cancel" else "Add",
-                                style = MaterialTheme.typography.labelMedium.copy(color = MonochromeColors.PureLight)
-                            )
+                        IconButton(onClick = { showEditActiveForm = false }, modifier = Modifier.size(28.dp)) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Close editor", tint = MonochromeColors.Silver, modifier = Modifier.size(18.dp))
                         }
                     }
 
-                    FrostedGlassCard(
-                        shape = RoundedCornerShape(18.dp),
-                        modifier = Modifier.fillMaxWidth()
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Column {
-                            state.profiles.forEachIndexed { idx, profile ->
-                                val active = profile.id == state.session.id
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .background(if (active) MonochromeColors.GlassFillLow else Color.Transparent)
-                                        .clickable { onSwitchProfile(profile.id) }
-                                        .padding(horizontal = 14.dp, vertical = 11.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    ProfileAvatarBadge(session = profile, sizeDp = 38)
-                                    Spacer(modifier = Modifier.width(12.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = profile.displayName,
-                                            style = MaterialTheme.typography.titleSmall.copy(
-                                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
-                                            ),
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = "@${profile.username}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MonochromeColors.Silver
-                                        )
+                        ProfileAvatarBadge(
+                            name = editDisplayName.ifBlank { editUsername },
+                            avatarUrl = editAvatarUrl,
+                            sizeDp = 46
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SmallAccountPill(
+                                label = if (editAvatarUrl.isBlank()) "Choose photo" else "Change photo",
+                                onClick = { activePhotoPicker.launch("image/*") }
+                            )
+                            if (editAvatarUrl.isNotBlank()) {
+                                SmallAccountPill(
+                                    label = "Remove",
+                                    onClick = {
+                                        editAvatarUrl = ""
+                                        onUpdateProfile(editDisplayName, editUsername, "")
                                     }
-                                    if (active) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Check,
-                                            contentDescription = "Active",
-                                            tint = MonochromeColors.PureLight,
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                    } else if (profile.id != AccountSession.DEFAULT_PROFILE_ID) {
-                                        IconButton(
-                                            onClick = { onDeleteProfile(profile.id) },
-                                            modifier = Modifier.size(34.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.DeleteOutline,
-                                                contentDescription = "Delete profile",
-                                                tint = MonochromeColors.Silver,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                    }
-                                }
-                                if (idx < state.profiles.lastIndex) {
-                                    HorizontalDivider(
-                                        thickness = 0.6.dp,
-                                        color = MonochromeColors.SpecularDim,
-                                        modifier = Modifier.padding(horizontal = 14.dp)
-                                    )
-                                }
+                                )
                             }
                         }
                     }
-                }
 
-                // Collapsible "Edit active profile" drawer
-                AnimatedVisibility(
-                    visible = showEditActiveForm,
-                    enter = expandVertically() + fadeIn(),
-                    exit = shrinkVertically() + fadeOut()
-                ) {
-                    FrostedGlassCard(
-                        shape = RoundedCornerShape(18.dp),
+                    CleanAccountField(
+                        label = "Display name",
+                        value = editDisplayName,
+                        placeholder = "Your name",
+                        onValueChange = { editDisplayName = it }
+                    )
+                    CleanAccountField(
+                        label = "Handle",
+                        value = editUsername,
+                        placeholder = "username",
+                        onValueChange = { editUsername = it }
+                    )
+
+                    AccountActionButton(
+                        label = "Save changes",
+                        icon = Icons.Rounded.Check,
+                        primary = true,
+                        onClick = {
+                            onUpdateProfile(editDisplayName, editUsername, editAvatarUrl)
+                            showEditActiveForm = false
+                        },
                         modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { showEditActiveForm = false },
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text("Edit active profile", style = MaterialTheme.typography.titleSmall)
-                                Icon(
-                                    imageVector = Icons.Rounded.KeyboardArrowUp,
-                                    contentDescription = "Collapse",
-                                    tint = MonochromeColors.Silver
-                                )
-                            }
-                            LocalTextField(
-                                label = "Display Name",
-                                value = editDisplayName,
-                                placeholder = "Your Name",
-                                onValueChange = { editDisplayName = it }
-                            )
-                            LocalTextField(
-                                label = "Handle (@username)",
-                                value = editUsername,
-                                placeholder = "pixcletube",
-                                onValueChange = { editUsername = it }
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                MonochromeGlassPill(
-                                    label = if (editAvatarUrl.isBlank()) "Upload photo" else "Change photo",
-                                    icon = Icons.Rounded.PhotoLibrary,
-                                    onClick = { activePhotoPicker.launch("image/*") }
-                                )
-                                if (editAvatarUrl.isNotBlank()) {
-                                    MonochromeGlassPill(
-                                        label = "Remove",
-                                        icon = Icons.Rounded.DeleteOutline,
-                                        onClick = {
-                                            editAvatarUrl = ""
-                                            onUpdateProfile(editDisplayName, editUsername, "")
-                                        }
-                                    )
-                                }
-                            }
-                            MonochromeGlassPill(
-                                label = "Save changes",
-                                icon = Icons.Rounded.Check,
-                                selected = true,
-                                onClick = {
-                                    onUpdateProfile(editDisplayName, editUsername, editAvatarUrl)
-                                    showEditActiveForm = false
-                                }
-                            )
-                        }
-                    }
-                }
-
-                // Collapsible "Create new profile" drawer
-                AnimatedVisibility(
-                    visible = showNewForm,
-                    enter = expandVertically() + fadeIn(),
-                    exit = shrinkVertically() + fadeOut()
-                ) {
-                    FrostedGlassCard(
-                        shape = RoundedCornerShape(18.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Text("New device profile", style = MaterialTheme.typography.titleSmall)
-                            LocalTextField(
-                                label = "Profile Name",
-                                value = newDisplayName,
-                                placeholder = "Personal",
-                                onValueChange = { newDisplayName = it }
-                            )
-                            LocalTextField(
-                                label = "Handle",
-                                value = newUsername,
-                                placeholder = "personal",
-                                onValueChange = { newUsername = it }
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                MonochromeGlassPill(
-                                    label = if (newAvatarPath.isBlank()) "Upload photo" else "Photo selected",
-                                    icon = Icons.Rounded.PhotoLibrary,
-                                    selected = newAvatarPath.isNotBlank(),
-                                    onClick = { newProfilePhotoPicker.launch("image/*") }
-                                )
-                                if (newAvatarPath.isNotBlank()) {
-                                    MonochromeGlassPill(
-                                        label = "Clear",
-                                        icon = Icons.Rounded.DeleteOutline,
-                                        onClick = { newAvatarPath = "" }
-                                    )
-                                }
-                            }
-                            MonochromeGlassPill(
-                                label = "Create profile",
-                                icon = Icons.Rounded.Add,
-                                selected = true,
-                                onClick = {
-                                    onCreateProfile(newDisplayName, newUsername, newAvatarPath)
-                                    newDisplayName = ""
-                                    newUsername = ""
-                                    newAvatarPath = ""
-                                    showNewForm = false
-                                }
-                            )
-                        }
-                    }
-                }
-
-                // YouTube-style clean footer action list
-                FrostedGlassCard(
-                    shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column {
-                        AccountMenuRow(
-                            icon = Icons.Rounded.Tv,
-                            title = "Your channel",
-                            subtitle = if (yt.isConnected) "Videos, playlists & uploads" else "Connect YouTube to sync channel",
-                            onClick = onOpenYourChannel
-                        )
-                        HorizontalDivider(
-                            thickness = 0.6.dp,
-                            color = MonochromeColors.SpecularDim,
-                            modifier = Modifier.padding(horizontal = 14.dp)
-                        )
-                        AccountMenuRow(
-                            icon = Icons.Rounded.Edit,
-                            title = "Edit local profile",
-                            subtitle = "${state.session.displayName} (@${state.session.username})",
-                            trailingIcon = if (showEditActiveForm) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
-                            onClick = { showEditActiveForm = !showEditActiveForm }
-                        )
-                        HorizontalDivider(
-                            thickness = 0.6.dp,
-                            color = MonochromeColors.SpecularDim,
-                            modifier = Modifier.padding(horizontal = 14.dp)
-                        )
-                        AccountMenuRow(
-                            icon = Icons.Rounded.Settings,
-                            title = "Settings",
-                            subtitle = "Quality, audio tracks, region, app icon",
-                            onClick = {
-                                onClose()
-                                onOpenSettings()
-                            }
-                        )
-                    }
-                }
-
-                if (extraBottomPadding > 0.dp) {
-                    Spacer(modifier = Modifier.height(extraBottomPadding))
+                    )
                 }
             }
+
+            // Connected YouTube Channels Group
+            if (yt.isConnected) {
+                SectionLabel(
+                    text = if (yt.availableChannels.size > 1) "YouTube channels (${yt.availableChannels.size})" else "YouTube channel"
+                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(AccountSurfaceBg)
+                        .border(0.8.dp, AccountBorder, RoundedCornerShape(20.dp))
+                ) {
+                    yt.availableChannels.forEachIndexed { idx, channel ->
+                        val isCurrent = channel.isSelected ||
+                            (yt.selectedPageId.isNotBlank() && channel.pageId == yt.selectedPageId)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(if (isCurrent) Color(0xFF212125) else Color.Transparent)
+                                .clickable { onSwitchYouTubeChannel(channel) }
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            ProfileAvatarBadge(
+                                name = channel.displayName,
+                                avatarUrl = channel.avatarUrl,
+                                sizeDp = 40
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = channel.displayName,
+                                    style = MaterialTheme.typography.titleSmall.copy(
+                                        color = Color.White,
+                                        fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (channel.handle.isNotBlank()) {
+                                    Text(
+                                        text = channel.handle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MonochromeColors.Silver,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            if (isCurrent) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = "Active channel",
+                                    tint = AccountPrimaryPill,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                        if (idx < yt.availableChannels.lastIndex) {
+                            HorizontalDivider(thickness = 0.6.dp, color = AccountBorder, modifier = Modifier.padding(horizontal = 14.dp))
+                        }
+                    }
+
+                    HorizontalDivider(thickness = 0.6.dp, color = AccountBorder)
+                    AccountMenuRow(
+                        icon = Icons.Rounded.SwitchAccount,
+                        title = "Refresh all channels",
+                        subtitle = "Find brand & secondary channels",
+                        onClick = onOpenYouTubeChannelSwitcher
+                    )
+                    HorizontalDivider(thickness = 0.6.dp, color = AccountBorder, modifier = Modifier.padding(horizontal = 14.dp))
+                    AccountMenuRow(
+                        icon = Icons.Rounded.Logout,
+                        title = "Sign out of YouTube",
+                        subtitle = "Keep local profiles & downloads",
+                        onClick = onDisconnectYouTube
+                    )
+                }
+            }
+
+            // On-Device Profiles Group
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                SectionLabel(text = "Device profiles (${state.profiles.size})")
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(AccountSecondaryPill)
+                        .clickable {
+                            showEditActiveForm = false
+                            showNewForm = !showNewForm
+                        }
+                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = if (showNewForm) Icons.Rounded.Close else Icons.Rounded.Add,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = if (showNewForm) "Cancel" else "Add",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = Color.White,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    )
+                }
+            }
+
+            // Collapsible New Profile Form
+            AnimatedVisibility(
+                visible = showNewForm,
+                enter = expandVertically(tween(240)) + fadeIn(tween(200)),
+                exit = shrinkVertically(tween(200)) + fadeOut(tween(150))
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(AccountSurfaceBg)
+                        .border(0.8.dp, AccountBorder, RoundedCornerShape(20.dp))
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = "Create device profile",
+                        style = MaterialTheme.typography.titleSmall.copy(color = Color.White, fontWeight = FontWeight.Bold)
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        ProfileAvatarBadge(
+                            name = newDisplayName.ifBlank { newUsername.ifBlank { "N" } },
+                            avatarUrl = newAvatarPath,
+                            sizeDp = 44
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SmallAccountPill(
+                                label = if (newAvatarPath.isBlank()) "Choose photo" else "Change photo",
+                                onClick = { newProfilePhotoPicker.launch("image/*") }
+                            )
+                            if (newAvatarPath.isNotBlank()) {
+                                SmallAccountPill(label = "Clear", onClick = { newAvatarPath = "" })
+                            }
+                        }
+                    }
+                    CleanAccountField(
+                        label = "Profile name",
+                        value = newDisplayName,
+                        placeholder = "Personal",
+                        onValueChange = { newDisplayName = it }
+                    )
+                    CleanAccountField(
+                        label = "Handle",
+                        value = newUsername,
+                        placeholder = "personal",
+                        onValueChange = { newUsername = it }
+                    )
+                    AccountActionButton(
+                        label = "Create profile",
+                        icon = Icons.Rounded.Add,
+                        primary = true,
+                        onClick = {
+                            onCreateProfile(newDisplayName, newUsername, newAvatarPath)
+                            newDisplayName = ""
+                            newUsername = ""
+                            newAvatarPath = ""
+                            showNewForm = false
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(AccountSurfaceBg)
+                    .border(0.8.dp, AccountBorder, RoundedCornerShape(20.dp))
+            ) {
+                state.profiles.forEachIndexed { idx, profile ->
+                    val active = profile.id == state.session.id
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(if (active) Color(0xFF212125) else Color.Transparent)
+                            .clickable { onSwitchProfile(profile.id) }
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        ProfileAvatarBadge(
+                            name = profile.displayName.ifBlank { profile.username },
+                            avatarUrl = profile.avatarUrl,
+                            sizeDp = 40
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = profile.displayName,
+                                style = MaterialTheme.typography.titleSmall.copy(
+                                    color = Color.White,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "@${profile.username}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MonochromeColors.Silver
+                            )
+                        }
+                        if (active) {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = "Active",
+                                tint = AccountPrimaryPill,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        } else if (profile.id != AccountSession.DEFAULT_PROFILE_ID) {
+                            IconButton(
+                                onClick = { onDeleteProfile(profile.id) },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = "Delete profile",
+                                    tint = MonochromeColors.Silver,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                    if (idx < state.profiles.lastIndex) {
+                        HorizontalDivider(thickness = 0.6.dp, color = AccountBorder, modifier = Modifier.padding(horizontal = 14.dp))
+                    }
+                }
+            }
+
+            // Recommendation Taste Card
+            SectionLabel(text = "Your recommendation taste")
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(AccountSurfaceBg)
+                    .border(0.8.dp, AccountBorder, RoundedCornerShape(20.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(AccountSecondaryPill),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.AutoAwesome,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Column {
+                            Text(
+                                text = "${tasteSummary.totalSignals} signals tracked",
+                                style = MaterialTheme.typography.titleSmall.copy(
+                                    color = Color.White,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            )
+                            Text(
+                                text = "${tasteSummary.interestedCount} interested • ${tasteSummary.dismissedCount} hidden • ${tasteSummary.mutedChannelsCount} muted",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MonochromeColors.Silver
+                            )
+                        }
+                    }
+                    if (tasteSummary.totalSignals > 0 || tasteSummary.mutedChannelsCount > 0 || tasteSummary.dismissedCount > 0) {
+                        SmallAccountPill(label = "Reset", onClick = onResetTasteProfile)
+                    }
+                }
+
+                val chips = (tasteSummary.topCategories + tasteSummary.topTopics).distinct().take(8)
+                if (chips.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        chips.forEach { tag ->
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(Color(0xFF242428))
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                            ) {
+                                Text(
+                                    text = tag,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = Color(0xFFE5E5EA),
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "Tap Interested, Not interested, Like, Save, or watch videos to personalize Home.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MonochromeColors.Silver
+                    )
+                }
+            }
+
+            // Quick Actions Card
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(AccountSurfaceBg)
+                    .border(0.8.dp, AccountBorder, RoundedCornerShape(20.dp))
+            ) {
+                AccountMenuRow(
+                    icon = Icons.Rounded.Tv,
+                    title = "Your channel",
+                    subtitle = if (yt.isConnected) "Videos, playlists & uploads" else "Connect YouTube to sync channel",
+                    onClick = onOpenYourChannel
+                )
+                if (yt.isConnected) {
+                    HorizontalDivider(thickness = 0.6.dp, color = AccountBorder, modifier = Modifier.padding(horizontal = 14.dp))
+                    AccountMenuRow(
+                        icon = Icons.Rounded.Edit,
+                        title = "Edit local profile",
+                        subtitle = "${state.session.displayName} (@${state.session.username})",
+                        onClick = {
+                            showNewForm = false
+                            showEditActiveForm = !showEditActiveForm
+                        }
+                    )
+                }
+                HorizontalDivider(thickness = 0.6.dp, color = AccountBorder, modifier = Modifier.padding(horizontal = 14.dp))
+                AccountMenuRow(
+                    icon = Icons.Outlined.Settings,
+                    title = "App settings",
+                    subtitle = "Quality, audio tracks, region, app icon",
+                    onClick = {
+                        onClose()
+                        onOpenSettings()
+                    }
+                )
+            }
+
+            if (extraBottomPadding > 0.dp) {
+                Spacer(modifier = Modifier.height(extraBottomPadding))
+            }
         }
+    }
+}
+
+@Composable
+private fun SectionLabel(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelLarge.copy(
+            color = MonochromeColors.Silver,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 12.5.sp
+        ),
+        modifier = Modifier.padding(horizontal = 4.dp)
+    )
+}
+
+@Composable
+private fun AccountActionButton(
+    label: String,
+    icon: ImageVector,
+    primary: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier
+            .height(42.dp)
+            .clip(RoundedCornerShape(50))
+            .background(if (primary) AccountPrimaryPill else AccountSecondaryPill)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = if (primary) Color.Black else Color.White,
+            modifier = Modifier.size(16.dp)
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge.copy(
+                color = if (primary) Color.Black else Color.White,
+                fontWeight = FontWeight.SemiBold
+            ),
+            maxLines = 1,
+            softWrap = false
+        )
+    }
+}
+
+@Composable
+private fun SmallAccountPill(
+    label: String,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(AccountSecondaryPill)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                color = Color.White,
+                fontWeight = FontWeight.SemiBold
+            )
+        )
     }
 }
 
@@ -756,27 +937,37 @@ private fun AccountMenuRow(
     icon: ImageVector,
     title: String,
     subtitle: String? = null,
-    trailingIcon: ImageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
     onClick: () -> Unit
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 13.dp),
+            .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = MonochromeColors.PureLight,
-            modifier = Modifier.size(22.dp)
-        )
-        Spacer(modifier = Modifier.width(14.dp))
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(CircleShape)
+                .background(AccountSecondaryPill),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+        Spacer(modifier = Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
-                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                style = MaterialTheme.typography.bodyLarge.copy(
+                    color = Color.White,
+                    fontWeight = FontWeight.Medium
+                ),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -791,7 +982,7 @@ private fun AccountMenuRow(
             }
         }
         Icon(
-            imageVector = trailingIcon,
+            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
             contentDescription = null,
             tint = MonochromeColors.Ash,
             modifier = Modifier.size(20.dp)
@@ -800,28 +991,34 @@ private fun AccountMenuRow(
 }
 
 @Composable
-private fun ProfileAvatarBadge(session: AccountSession, sizeDp: Int) {
+private fun ProfileAvatarBadge(
+    name: String,
+    avatarUrl: String,
+    sizeDp: Int
+) {
     Box(
         modifier = Modifier
             .size(sizeDp.dp)
             .clip(CircleShape)
-            .border(1.dp, MonochromeColors.SpecularBright, CircleShape)
-            .background(MonochromeColors.Graphite),
+            .border(1.dp, Color(0xFF3A3A3E), CircleShape)
+            .background(Color(0xFF262628)),
         contentAlignment = Alignment.Center
     ) {
-        if (session.avatarUrl.isNotBlank()) {
+        if (avatarUrl.isNotBlank()) {
             AsyncImage(
-                model = session.avatarUrl,
-                contentDescription = session.displayName,
+                model = avatarUrl,
+                contentDescription = name,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
             )
         } else {
-            val ch = session.displayName.ifBlank { session.username }
-                .firstOrNull()?.uppercaseChar()?.toString() ?: "P"
+            val ch = name.firstOrNull()?.uppercaseChar()?.toString() ?: "P"
             Text(
                 text = ch,
-                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                style = MaterialTheme.typography.titleMedium.copy(
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold
+                )
             )
         }
     }
@@ -842,21 +1039,25 @@ private suspend fun copyPickedImageToAppStorage(context: Context, uri: Uri): Str
     }
 
 @Composable
-private fun LocalTextField(
+private fun CleanAccountField(
     label: String,
     value: String,
     placeholder: String,
     onValueChange: (String) -> Unit
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(text = label, style = MaterialTheme.typography.labelSmall, color = MonochromeColors.Silver)
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+            color = MonochromeColors.Silver
+        )
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(MonochromeColors.GlassFillLow)
-                .border(1.dp, MonochromeColors.SpecularMid, RoundedCornerShape(14.dp))
-                .padding(horizontal = 12.dp, vertical = 10.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(AccountInputBg)
+                .border(1.dp, AccountBorder, RoundedCornerShape(12.dp))
+                .padding(horizontal = 12.dp, vertical = 11.dp)
         ) {
             if (value.isEmpty()) {
                 Text(
@@ -869,9 +1070,9 @@ private fun LocalTextField(
                 onValueChange = onValueChange,
                 singleLine = true,
                 textStyle = MaterialTheme.typography.bodyMedium.copy(
-                    color = MonochromeColors.PureLight
+                    color = Color.White
                 ),
-                cursorBrush = SolidColor(MonochromeColors.PureLight),
+                cursorBrush = SolidColor(AccountPrimaryPill),
                 modifier = Modifier.fillMaxWidth()
             )
         }

@@ -77,7 +77,8 @@ fun SubscriptionsScreen(
     onChannelClick: (String) -> Unit,
     onToggleSubscribe: (channelUrl: String, name: String, avatar: String, subs: Long) -> Unit = { _, _, _, _ -> },
     modifier: Modifier = Modifier,
-    onSaveToPlaylist: ((VideoItem) -> Unit)? = null
+    onSaveToPlaylist: ((VideoItem) -> Unit)? = null,
+    onMoreVideoClick: ((VideoItem) -> Unit)? = null
 ) {
     var searchChannelQuery by rememberSaveable { mutableStateOf("") }
     val filteredSubs = remember(subscriptions, searchChannelQuery) {
@@ -321,7 +322,7 @@ fun SubscriptionsScreen(
                         video = video,
                         showChannelAvatar = true,
                         onClick = { onVideoClick(video.url) },
-                        onMoreClick = onSaveToPlaylist?.let { cb -> { cb(video) } }
+                        onMoreClick = (onMoreVideoClick ?: onSaveToPlaylist)?.let { cb -> { cb(video) } }
                     )
                 }
             }

@@ -142,6 +142,7 @@ import com.glasstube.app.player.PlaybackService
 import com.glasstube.app.tv.PixcleTubeTvRoot
 import com.glasstube.app.ui.AppTab
 import com.glasstube.app.ui.MainViewModel
+import com.glasstube.app.ui.components.VideoOptionsSheet
 import com.glasstube.app.ui.screens.AccountSheet
 import com.glasstube.app.ui.screens.ChannelSheet
 import com.glasstube.app.ui.screens.CreatePlaylistDialog
@@ -303,6 +304,9 @@ private fun GlassTubeRoot(
     val isSettingsOpen by viewModel.isSettingsOpen.collectAsState()
     val activePlaylist by viewModel.activePlaylist.collectAsState()
     val playlistPickerVideo by viewModel.playlistPickerVideo.collectAsState()
+    val videoOptionsTarget by viewModel.videoOptionsTarget.collectAsState()
+    val feedbackToast by viewModel.feedbackToast.collectAsState()
+    val tasteSummary by viewModel.tasteSummary.collectAsState()
     val isCreatePlaylistOpen by viewModel.isCreatePlaylistOpen.collectAsState()
     val searchHistory by viewModel.searchHistory.collectAsState()
     val subscriptions by viewModel.subscriptions.collectAsState()
@@ -325,7 +329,19 @@ private fun GlassTubeRoot(
     val coroutineScope = rememberCoroutineScope()
     val view = LocalView.current
     val density = LocalDensity.current
+    val context = LocalContext.current
     val isImeVisible = WindowInsets.ime.getBottom(density) > 0
+
+    val launchShareIntent: (String, String) -> Unit = { title, url ->
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, title)
+            putExtra(Intent.EXTRA_TEXT, "$title\n$url")
+        }
+        runCatching {
+            context.startActivity(Intent.createChooser(shareIntent, "Share video"))
+        }
+    }
     var showStartupSplash by rememberSaveable { mutableStateOf(true) }
 
     val glassConfig = remember(
@@ -439,7 +455,9 @@ private fun GlassTubeRoot(
                             viewModel.playVideo(url)
                             viewModel.setCommentsExpanded(true)
                         },
-                        onSaveToPlaylist = viewModel::openSaveToPlaylist
+                        onSaveToPlaylist = viewModel::openSaveToPlaylist,
+                        onMoreVideoClick = viewModel::openVideoOptions,
+                        onVideosVisible = viewModel::recordVisibleImpressions
                     )
                 }
 
@@ -485,7 +503,8 @@ private fun GlassTubeRoot(
                         onVideoClick = viewModel::playVideo,
                         onChannelClick = viewModel::openChannel,
                         onToggleSubscribe = viewModel::toggleSubscription,
-                        onSaveToPlaylist = viewModel::openSaveToPlaylist
+                        onSaveToPlaylist = viewModel::openSaveToPlaylist,
+                        onMoreVideoClick = viewModel::openVideoOptions
                     )
                 }
 
@@ -493,6 +512,7 @@ private fun GlassTubeRoot(
                     LibraryScreen(
                         session = accountState.session,
                         isYouTubeConnected = accountState.youtubeAccount.isConnected,
+                        tasteSummary = tasteSummary,
                         downloads = downloads,
                         history = watchHistory,
                         playlists = playlists,
@@ -552,7 +572,8 @@ private fun GlassTubeRoot(
                 onClose = viewModel::closeSearch,
                 extraBottomPadding = searchBottomPadding,
                 hazeSourceState = searchHazeState,
-                onSaveToPlaylist = viewModel::openSaveToPlaylist
+                onSaveToPlaylist = viewModel::openSaveToPlaylist,
+                onMoreVideoClick = viewModel::openVideoOptions
             )
         }
 
@@ -605,6 +626,7 @@ private fun GlassTubeRoot(
         ) {
             AccountSheet(
                 state = accountState,
+                tasteSummary = tasteSummary,
                 onOpenYouTubeSignIn = viewModel::openYouTubeSignIn,
                 onOpenYouTubeChannelSwitcher = viewModel::openYouTubeChannelSwitcher,
                 onSyncYouTube = viewModel::syncYouTubeNow,
@@ -615,6 +637,7 @@ private fun GlassTubeRoot(
                 onCreateProfile = viewModel::createLocalProfile,
                 onSwitchProfile = viewModel::switchLocalProfile,
                 onDeleteProfile = viewModel::deleteLocalProfile,
+                onResetTasteProfile = viewModel::resetTasteProfile,
                 onOpenSettings = {
                     viewModel.closeAccountSheet()
                     viewModel.openSettings()
@@ -698,6 +721,7 @@ private fun GlassTubeRoot(
                 onVideoClick = viewModel::playVideo,
                 onShortClick = viewModel::openShortFromFeed,
                 onSaveToPlaylist = viewModel::openSaveToPlaylist,
+                onMoreVideoClick = viewModel::openVideoOptions,
                 onClose = viewModel::closeChannel,
                 extraBottomPadding = miniPlayerExtraBottom
             )
@@ -772,7 +796,25 @@ private fun GlassTubeRoot(
                 },
                 onPlayRelated = viewModel::playVideo,
                 onRetry = { playerState.activeVideo?.url?.let(viewModel::playVideo) },
-                onSaveRelatedToPlaylist = viewModel::openSaveToPlaylist
+                onSaveRelatedToPlaylist = viewModel::openSaveToPlaylist,
+                onMoreRelatedClick = viewModel::openVideoOptions,
+                onShareVideo = { details ->
+                    launchShareIntent(details.title, details.url)
+                    viewModel.recordVideoShared(
+                        com.glasstube.app.data.extractor.VideoItem(
+                            url = details.url,
+                            title = details.title,
+                            channelName = details.channelName,
+                            channelUrl = details.channelUrl,
+                            thumbnailUrl = details.thumbnailUrl,
+                            channelAvatarUrl = details.channelAvatarUrl,
+                            durationSeconds = details.durationSeconds,
+                            viewCount = details.viewCount,
+                            uploadedText = details.uploadDate,
+                            isLive = details.isLive
+                        )
+                    )
+                }
             )
         }
 
@@ -819,6 +861,81 @@ private fun GlassTubeRoot(
                 onCookiesCaptured = viewModel::onYouTubeCookiesCaptured,
                 onClose = viewModel::closeYouTubeSignIn
             )
+        }
+
+        // Global Three-Dots Video Options Sheet (Interested / Not interested / Mute channel / Save / Download / Share)
+        AnimatedVisibility(
+            visible = videoOptionsTarget != null,
+            enter = fadeIn(tween(160)),
+            exit = fadeOut(tween(140))
+        ) {
+            videoOptionsTarget?.let { targetVideo ->
+                val inWatchLater = playlistItems.any {
+                    it.playlistId == MainViewModel.WATCH_LATER_ID && it.videoUrl == targetVideo.url
+                }
+                VideoOptionsSheet(
+                    video = targetVideo,
+                    isInterested = viewModel.isVideoInterested(targetVideo.url),
+                    isInWatchLater = inWatchLater,
+                    isChannelMuted = viewModel.isChannelMuted(targetVideo.channelUrl, targetVideo.channelName),
+                    onInterested = { viewModel.markVideoInterested(targetVideo) },
+                    onNotInterested = { viewModel.markVideoNotInterested(targetVideo) },
+                    onMuteChannel = { viewModel.muteVideoChannel(targetVideo) },
+                    onToggleWatchLater = { viewModel.quickToggleWatchLater(targetVideo) },
+                    onSaveToPlaylist = { viewModel.openSaveToPlaylist(targetVideo) },
+                    onDownload = { viewModel.quickDownloadVideo(targetVideo) },
+                    onShare = {
+                        launchShareIntent(targetVideo.title, targetVideo.url)
+                        viewModel.recordVideoShared(targetVideo)
+                    },
+                    onOpenChannel = {
+                        if (playerState.isExpanded) viewModel.playerManager.setExpanded(false)
+                        viewModel.openChannel(targetVideo.channelUrl)
+                    },
+                    onDismiss = viewModel::closeVideoOptions
+                )
+            }
+        }
+
+        // Sleek monochrome feedback toast above bottom dock / mini-player
+        AnimatedVisibility(
+            visible = !feedbackToast.isNullOrBlank(),
+            enter = slideInVertically { it / 2 } + fadeIn(tween(180)),
+            exit = slideOutVertically { it / 2 } + fadeOut(tween(150)),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(
+                    start = 18.dp,
+                    end = 18.dp,
+                    bottom = if (showBottomDock) 92.dp + miniPlayerExtraBottom else 24.dp
+                )
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(Color(0xF01C1C1E))
+                    .border(1.dp, Color(0xFF3A3A3E), RoundedCornerShape(50))
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFFF5F5F7))
+                )
+                Text(
+                    text = feedbackToast.orEmpty(),
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        color = Color.White,
+                        fontWeight = FontWeight.Medium
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
 
         // Dialogs: Save Video to Playlist / Create Playlist

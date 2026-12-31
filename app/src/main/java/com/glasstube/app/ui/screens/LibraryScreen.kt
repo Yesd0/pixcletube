@@ -25,20 +25,24 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SwitchAccount
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -55,39 +59,42 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import com.glasstube.app.data.account.AccountSession
+import com.glasstube.app.data.extractor.TasteSummary
 import com.glasstube.app.data.local.DownloadEntity
 import com.glasstube.app.data.local.DownloadStatus
 import com.glasstube.app.data.local.PlaylistEntity
 import com.glasstube.app.data.local.PlaylistItemEntity
 import com.glasstube.app.data.local.WatchHistoryEntity
-import com.glasstube.app.ui.theme.FrostedGlassCard
 import com.glasstube.app.ui.theme.GlassActionBox
 import com.glasstube.app.ui.theme.MonochromeColors
 import com.glasstube.app.util.Formatters
 import dev.chrisbanes.haze.HazeState
 import kotlinx.coroutines.launch
 
+private val ProfileCardGradient = Brush.verticalGradient(
+    colors = listOf(Color(0xFF1C1C1E), Color(0xFF111113))
+)
+private val ProfileBorderColor = Color(0xFF2C2C2E)
+private val ProfilePrimaryPill = Color(0xFFF5F5F7)
+private val ProfileSecondaryPill = Color(0xFF262628)
+
 /**
- * Profile Page modeled directly after the user's paper blueprint + Photo 12.09.13.jpg:
- * - Subtle cool slate-blue radial wash at the top fading cleanly into #0F0F0F
- * - Top bar: Left = "Accounts ⌄" translucent pill, Right = Search + Settings gear icons
- * - Hero row: Circular avatar + bold display name + @handle
- * - Two wide equal rounded pills: "View channel" (soft ice-white #E6ECF8) | "Downloads" (dark #272727)
- * - "History >" horizontal carousel with duration badges, red resume progress bars, 2-line titles, ⋯
- * - "Library" section with layered stacked playlist card thumbnails + corner badge + ⋯
- * - Offline Downloads section directly below (quick-scrolled via "Downloads" pill!)
+ * Clean, smooth monochrome Profile / "You" screen matching the Home top bar & bottom dock language.
  */
 @Composable
 fun LibraryScreen(
     session: AccountSession,
     isYouTubeConnected: Boolean = false,
+    tasteSummary: TasteSummary = TasteSummary(),
     downloads: List<DownloadEntity>,
     history: List<WatchHistoryEntity>,
     playlists: List<PlaylistEntity>,
@@ -114,67 +121,87 @@ fun LibraryScreen(
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
 
+    val scrollToSection: (String) -> Unit = { target ->
+        scope.launch {
+            val histRows = if (history.isEmpty() || !expandFullHistory) 1 else history.size
+            val idx = when (target) {
+                "history" -> 3
+                "playlists" -> 3 + histRows + 1
+                "downloads" -> 3 + histRows + 1 + 1 + playlists.size
+                else -> 0
+            }
+            listState.animateScrollToItem(idx.coerceAtLeast(0))
+        }
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(MonochromeColors.Obsidian)
     ) {
-        // Subtle cool slate-blue top glow matching Photo 12.09.13.jpg
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(340.dp)
-                .background(
-                    Brush.verticalGradient(
-                        colors = listOf(
-                            MonochromeColors.ProfileGlowTop,
-                            Color(0xFF0E131D),
-                            MonochromeColors.Obsidian
-                        )
-                    )
-                )
-        )
-
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(top = topContentPadding, bottom = bottomContentPadding)
         ) {
-            // Top bar: [Accounts ⌄]  .....  [ Rounded Glass Box: Search | Settings ]
+            // 0: Minimal Top Bar
             item(key = "profile_top_bar") {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    GlassActionBox(
-                        hazeState = hazeState,
-                        shape = RoundedCornerShape(14.dp)
+                    Row(
+                        modifier = Modifier
+                            .height(40.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xFF1C1C1E))
+                            .border(0.8.dp, ProfileBorderColor, RoundedCornerShape(14.dp))
+                            .clickable(onClick = onOpenAccount)
+                            .padding(start = 6.dp, end = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Row(
+                        Box(
                             modifier = Modifier
-                                .height(40.dp)
-                                .clickable(onClick = onOpenAccount)
-                                .padding(start = 14.dp, end = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                .size(26.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFF2C2C2E)),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Text(
-                                text = "Accounts",
-                                style = MaterialTheme.typography.labelLarge.copy(
-                                    color = Color.White,
-                                    fontWeight = FontWeight.Medium
+                            if (session.avatarUrl.isNotBlank()) {
+                                AsyncImage(
+                                    model = session.avatarUrl,
+                                    contentDescription = session.displayName,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
                                 )
-                            )
-                            Icon(
-                                imageVector = Icons.Rounded.KeyboardArrowDown,
-                                contentDescription = "Switch account",
-                                tint = Color.White,
-                                modifier = Modifier.size(18.dp)
-                            )
+                            } else {
+                                Text(
+                                    text = session.displayName.ifBlank { session.username }
+                                        .firstOrNull()?.uppercaseChar()?.toString() ?: "P",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                )
+                            }
                         }
+                        Text(
+                            text = "Accounts",
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                color = Color.White,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = "Switch account",
+                            tint = MonochromeColors.Silver,
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
 
                     GlassActionBox(
@@ -212,12 +239,16 @@ fun LibraryScreen(
                 }
             }
 
-            // Hero Avatar + Name + @handle + Two Wide Pills (View channel | Downloads)
+            // 1: Elevated Monochrome Hero Profile Card
             item(key = "profile_hero") {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                        .padding(horizontal = 14.dp, vertical = 6.dp)
+                        .clip(RoundedCornerShape(24.dp))
+                        .background(ProfileCardGradient)
+                        .border(1.dp, ProfileBorderColor, RoundedCornerShape(24.dp))
+                        .padding(18.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
                     Row(
@@ -225,87 +256,162 @@ fun LibraryScreen(
                             .fillMaxWidth()
                             .clickable(onClick = onOpenAccount),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(16.dp)
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(76.dp)
-                                .clip(CircleShape)
-                                .background(MonochromeColors.Graphite),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            when {
-                                session.isSignedIn && session.avatarUrl.isNotBlank() -> {
-                                    AsyncImage(
-                                        model = session.avatarUrl,
-                                        contentDescription = session.displayName,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxSize()
-                                    )
-                                }
-                                session.isSignedIn -> {
-                                    val ch = session.displayName.ifBlank { session.username }
-                                        .firstOrNull()?.uppercaseChar()?.toString() ?: "P"
-                                    Text(
-                                        text = ch,
-                                        style = MaterialTheme.typography.headlineMedium.copy(
-                                            fontWeight = FontWeight.Bold
+                        Box(modifier = Modifier.size(68.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF262628))
+                                    .border(1.2.dp, Color(0xFF3E3E42), CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                when {
+                                    session.avatarUrl.isNotBlank() -> {
+                                        AsyncImage(
+                                            model = session.avatarUrl,
+                                            contentDescription = session.displayName,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize()
                                         )
-                                    )
+                                    }
+                                    session.displayName.isNotBlank() || session.username.isNotBlank() -> {
+                                        Text(
+                                            text = session.displayName.ifBlank { session.username }
+                                                .firstOrNull()?.uppercaseChar()?.toString() ?: "P",
+                                            style = MaterialTheme.typography.headlineMedium.copy(
+                                                color = Color.White,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        )
+                                    }
+                                    else -> {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Person,
+                                            contentDescription = null,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(30.dp)
+                                        )
+                                    }
                                 }
-                                else -> {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Person,
-                                        contentDescription = null,
-                                        tint = Color.White,
-                                        modifier = Modifier.size(34.dp)
+                            }
+                            if (isYouTubeConnected) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .size(16.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0xFF1C1C1E))
+                                        .padding(2.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .clip(CircleShape)
+                                            .background(MonochromeColors.OnlineGreen)
                                     )
                                 }
                             }
                         }
 
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Text(
-                                text = if (session.isSignedIn) {
-                                    session.displayName.ifBlank { session.username }
-                                } else {
-                                    "PixcleTube"
-                                },
-                                style = MaterialTheme.typography.headlineMedium.copy(
+                                text = session.displayName.ifBlank { "PixcleTube" },
+                                style = MaterialTheme.typography.headlineSmall.copy(
                                     fontWeight = FontWeight.Bold,
                                     color = Color.White
                                 ),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            Text(
-                                text = "@${session.username}${if (isYouTubeConnected) " • Synced" else ""}",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MonochromeColors.Silver,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "@${session.username.ifBlank { "local" }}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MonochromeColors.Silver,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .background(Color(0xFF262628))
+                                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = if (isYouTubeConnected) "Synced" else "Local",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            color = if (isYouTubeConnected) ProfilePrimaryPill else MonochromeColors.Silver,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    )
+                                }
+                            }
                         }
+
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = "Manage account",
+                            tint = MonochromeColors.Silver,
+                            modifier = Modifier.size(22.dp)
+                        )
                     }
 
-                    // Two equal wide pill buttons matching Photo 12.09.13.jpg + Blueprint ("View channel" | "Downloads")
+                    // Compact scannable stats strip
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color(0xFF141416))
+                            .border(0.7.dp, ProfileBorderColor, RoundedCornerShape(16.dp))
+                            .padding(vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        ProfileStatCell(
+                            count = history.size,
+                            label = "History",
+                            onClick = { scrollToSection("history") },
+                            modifier = Modifier.weight(1f)
+                        )
+                        Box(modifier = Modifier.width(0.8.dp).height(26.dp).background(ProfileBorderColor))
+                        ProfileStatCell(
+                            count = playlists.size,
+                            label = "Playlists",
+                            onClick = { scrollToSection("playlists") },
+                            modifier = Modifier.weight(1f)
+                        )
+                        Box(modifier = Modifier.width(0.8.dp).height(26.dp).background(ProfileBorderColor))
+                        ProfileStatCell(
+                            count = downloads.size,
+                            label = "Offline",
+                            onClick = { scrollToSection("downloads") },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    // Primary + secondary pills
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Box(
                             modifier = Modifier
                                 .weight(1f)
                                 .height(42.dp)
                                 .clip(RoundedCornerShape(50))
-                                .background(MonochromeColors.SoftIcePill)
+                                .background(ProfilePrimaryPill)
                                 .clickable(onClick = onOpenYourChannel),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
                                 text = "View channel",
                                 style = MaterialTheme.typography.labelLarge.copy(
-                                    color = MonochromeColors.Obsidian,
+                                    color = Color.Black,
                                     fontWeight = FontWeight.SemiBold
                                 )
                             )
@@ -315,19 +421,12 @@ fun LibraryScreen(
                                 .weight(1f)
                                 .height(42.dp)
                                 .clip(RoundedCornerShape(50))
-                                .background(MonochromeColors.Smoke)
-                                .clickable {
-                                    scope.launch {
-                                        val historyItemsCount = if (history.isEmpty() || !expandFullHistory) 1 else history.size
-                                        // top_bar(0), hero(1), history_header(2), history items, library_header, playlists -> downloads_header
-                                        val downloadsHeaderIndex = 3 + historyItemsCount + 1 + playlists.size
-                                        listState.animateScrollToItem(downloadsHeaderIndex)
-                                    }
-                                },
+                                .background(ProfileSecondaryPill)
+                                .clickable(onClick = onOpenAccount),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = if (downloads.isNotEmpty()) "Downloads (${downloads.size})" else "Downloads",
+                                text = "Manage account",
                                 style = MaterialTheme.typography.labelLarge.copy(
                                     color = Color.White,
                                     fontWeight = FontWeight.SemiBold
@@ -338,7 +437,58 @@ fun LibraryScreen(
                 }
             }
 
-            // History > Header + Horizontal Carousel
+            // 2: Quick Action Pills Row
+            item(key = "profile_quick_actions") {
+                LazyRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp, bottom = 6.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    item(key = "qa_playlist") {
+                        ProfileActionChip(
+                            icon = Icons.Rounded.Add,
+                            label = "New playlist",
+                            onClick = onOpenCreatePlaylist
+                        )
+                    }
+                    item(key = "qa_downloads") {
+                        ProfileActionChip(
+                            icon = Icons.Outlined.Download,
+                            label = "Downloads",
+                            onClick = { scrollToSection("downloads") }
+                        )
+                    }
+                    item(key = "qa_switch") {
+                        ProfileActionChip(
+                            icon = Icons.Rounded.SwitchAccount,
+                            label = "Switch account",
+                            onClick = onOpenAccount
+                        )
+                    }
+                    if (tasteSummary.totalSignals > 0) {
+                        item(key = "qa_taste") {
+                            val topLabel = tasteSummary.topCategories.firstOrNull()
+                                ?: "${tasteSummary.totalSignals} signals"
+                            ProfileActionChip(
+                                icon = Icons.Outlined.AutoAwesome,
+                                label = "Taste: $topLabel",
+                                onClick = onOpenAccount
+                            )
+                        }
+                    }
+                    item(key = "qa_settings") {
+                        ProfileActionChip(
+                            icon = Icons.Outlined.Settings,
+                            label = "Settings",
+                            onClick = onOpenSettings
+                        )
+                    }
+                }
+            }
+
+            // 3: History Header
             item(key = "history_header") {
                 Row(
                     modifier = Modifier
@@ -354,7 +504,7 @@ fun LibraryScreen(
                     ) {
                         Text(
                             text = "History",
-                            style = MaterialTheme.typography.headlineSmall.copy(
+                            style = MaterialTheme.typography.titleLarge.copy(
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White
                             )
@@ -363,42 +513,57 @@ fun LibraryScreen(
                             imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                             contentDescription = null,
                             tint = MonochromeColors.Silver,
-                            modifier = Modifier.size(22.dp)
+                            modifier = Modifier.size(20.dp)
                         )
                     }
-                    if (history.isNotEmpty() && expandFullHistory) {
-                        Text(
-                            text = "Clear",
-                            style = MaterialTheme.typography.labelMedium.copy(color = MonochromeColors.Silver),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .clickable(onClick = onClearHistory)
-                                .padding(horizontal = 10.dp, vertical = 4.dp)
-                        )
+                    if (history.isNotEmpty()) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (expandFullHistory) {
+                                Text(
+                                    text = "Clear all",
+                                    style = MaterialTheme.typography.labelMedium.copy(color = MonochromeColors.Silver),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .background(ProfileSecondaryPill)
+                                        .clickable(onClick = onClearHistory)
+                                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                            Text(
+                                text = if (expandFullHistory) "Show less" else "See all",
+                                style = MaterialTheme.typography.labelMedium.copy(color = Color.White),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(ProfileSecondaryPill)
+                                    .clickable { expandFullHistory = !expandFullHistory }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
                     }
                 }
             }
 
             if (history.isEmpty()) {
                 item(key = "empty_history") {
-                    Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                    Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
                         EmptyLibraryCard(
                             icon = Icons.Rounded.History,
                             title = "No watch history yet",
-                            body = "Videos you watch will show up here."
+                            body = "Videos you watch will show up here for quick resume."
                         )
                     }
                 }
             } else if (!expandFullHistory) {
                 item(key = "history_carousel") {
                     LazyRow(
-                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         items(history.take(20), key = { "hist_card_${it.videoUrl}" }) { entry ->
                             HistoryCarouselCard(
                                 entry = entry,
-                                onPlay = { onPlayHistoryVideo(entry.videoUrl) }
+                                onPlay = { onPlayHistoryVideo(entry.videoUrl) },
+                                onDelete = { onDeleteHistoryItem(entry.videoUrl) }
                             )
                         }
                     }
@@ -413,7 +578,7 @@ fun LibraryScreen(
                 }
             }
 
-            // Library Section Header + Layered Stacked Playlist Rows (matching Photo 12.09.13.jpg)
+            // Playlists / Library Header
             item(key = "library_header") {
                 Row(
                     modifier = Modifier
@@ -423,8 +588,8 @@ fun LibraryScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Library",
-                        style = MaterialTheme.typography.headlineSmall.copy(
+                        text = "Playlists",
+                        style = MaterialTheme.typography.titleLarge.copy(
                             fontWeight = FontWeight.Bold,
                             color = Color.White
                         )
@@ -432,7 +597,7 @@ fun LibraryScreen(
                     Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(50))
-                            .background(MonochromeColors.Smoke)
+                            .background(ProfileSecondaryPill)
                             .clickable(onClick = onOpenCreatePlaylist)
                             .padding(horizontal = 12.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -446,7 +611,10 @@ fun LibraryScreen(
                         )
                         Text(
                             text = "New",
-                            style = MaterialTheme.typography.labelMedium.copy(color = Color.White)
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                color = Color.White,
+                                fontWeight = FontWeight.SemiBold
+                            )
                         )
                     }
                 }
@@ -462,7 +630,7 @@ fun LibraryScreen(
                 )
             }
 
-            // Offline Downloads Section
+            // Offline Downloads Header
             item(key = "downloads_header") {
                 Row(
                     modifier = Modifier
@@ -473,7 +641,7 @@ fun LibraryScreen(
                 ) {
                     Text(
                         text = "Downloads (${downloads.size})",
-                        style = MaterialTheme.typography.headlineSmall.copy(
+                        style = MaterialTheme.typography.titleLarge.copy(
                             fontWeight = FontWeight.Bold,
                             color = Color.White
                         )
@@ -483,21 +651,26 @@ fun LibraryScreen(
 
             if (!exportStatusMessage.isNullOrBlank()) {
                 item(key = "export_status_banner") {
-                    Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-                        FrostedGlassCard(modifier = Modifier.fillMaxWidth()) {
-                            Text(
-                                text = exportStatusMessage,
-                                style = MaterialTheme.typography.bodySmall.copy(color = Color.White),
-                                modifier = Modifier.padding(12.dp)
-                            )
-                        }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 6.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xFF1C1C1E))
+                            .border(0.8.dp, ProfileBorderColor, RoundedCornerShape(14.dp))
+                            .padding(horizontal = 14.dp, vertical = 10.dp)
+                    ) {
+                        Text(
+                            text = exportStatusMessage,
+                            style = MaterialTheme.typography.bodySmall.copy(color = Color.White)
+                        )
                     }
                 }
             }
 
             if (downloads.isEmpty()) {
                 item(key = "empty_downloads") {
-                    Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+                    Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
                         EmptyLibraryCard(
                             icon = Icons.Rounded.Download,
                             title = "No offline downloads",
@@ -520,9 +693,73 @@ fun LibraryScreen(
 }
 
 @Composable
+private fun ProfileStatCell(
+    count: Int,
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 2.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = count.toString(),
+            style = MaterialTheme.typography.titleMedium.copy(
+                color = Color.White,
+                fontWeight = FontWeight.Bold
+            )
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MonochromeColors.Silver
+        )
+    }
+}
+
+@Composable
+private fun ProfileActionChip(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(Color(0xFF1C1C1E))
+            .border(0.8.dp, ProfileBorderColor, RoundedCornerShape(50))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = Color.White,
+            modifier = Modifier.size(16.dp)
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium.copy(
+                color = Color.White,
+                fontWeight = FontWeight.Medium
+            ),
+            maxLines = 1,
+            softWrap = false
+        )
+    }
+}
+
+@Composable
 private fun HistoryCarouselCard(
     entry: WatchHistoryEntity,
-    onPlay: () -> Unit
+    onPlay: () -> Unit,
+    onDelete: () -> Unit
 ) {
     val progress = if (entry.durationSeconds > 0L) {
         (entry.positionMs.toFloat() / (entry.durationSeconds * 1000f)).coerceIn(0f, 1f)
@@ -530,14 +767,14 @@ private fun HistoryCarouselCard(
 
     Column(
         modifier = Modifier
-            .width(156.dp)
+            .width(164.dp)
             .clickable(onClick = onPlay)
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
-                .clip(RoundedCornerShape(10.dp))
+                .clip(RoundedCornerShape(12.dp))
                 .background(MonochromeColors.Graphite)
         ) {
             AsyncImage(
@@ -552,7 +789,7 @@ private fun HistoryCarouselCard(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .padding(6.dp)
-                        .clip(RoundedCornerShape(4.dp))
+                        .clip(RoundedCornerShape(5.dp))
                         .background(Color(0xCC000000))
                         .padding(horizontal = 5.dp, vertical = 1.dp)
                 ) {
@@ -577,7 +814,7 @@ private fun HistoryCarouselCard(
                         modifier = Modifier
                             .fillMaxHeight()
                             .fillMaxWidth(progress)
-                            .background(MonochromeColors.LiveAccent)
+                            .background(ProfilePrimaryPill)
                     )
                 }
             }
@@ -603,21 +840,21 @@ private fun HistoryCarouselCard(
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            Icon(
-                imageVector = Icons.Rounded.MoreHoriz,
-                contentDescription = null,
-                tint = MonochromeColors.Silver,
-                modifier = Modifier
-                    .padding(top = 2.dp)
-                    .size(18.dp)
-            )
+            IconButton(
+                onClick = onDelete,
+                modifier = Modifier.size(24.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Remove from history",
+                    tint = MonochromeColors.Silver,
+                    modifier = Modifier.size(15.dp)
+                )
+            }
         }
     }
 }
 
-/**
- * Stacked layered playlist thumbnail row mirroring Photo 12.09.13.jpg ("Liked videos" / "Watch Later").
- */
 @Composable
 private fun StackedPlaylistRow(
     playlist: PlaylistEntity,
@@ -630,32 +867,30 @@ private fun StackedPlaylistRow(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(horizontal = 14.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Layered stacked card visual
         Box(
             modifier = Modifier
                 .width(136.dp)
                 .height(82.dp)
         ) {
-            // Back card peek tab
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .width(114.dp)
                     .height(14.dp)
                     .clip(RoundedCornerShape(topStart = 10.dp, topEnd = 10.dp))
-                    .background(Color(0xFF474747))
+                    .background(Color(0xFF3A3A3E))
             )
-            // Front rounded cover thumbnail
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .height(74.dp)
                     .clip(RoundedCornerShape(12.dp))
-                    .background(MonochromeColors.Graphite),
+                    .background(Color(0xFF1C1C1E))
+                    .border(0.6.dp, ProfileBorderColor, RoundedCornerShape(12.dp)),
                 contentAlignment = Alignment.Center
             ) {
                 if (coverUrl.isNotBlank()) {
@@ -674,14 +909,13 @@ private fun StackedPlaylistRow(
                     )
                 }
 
-                // Bottom-right circular badge matching reference screenshot
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .padding(6.dp)
                         .size(26.dp)
                         .clip(CircleShape)
-                        .background(Color(0xCC202024))
+                        .background(Color(0xCC1C1C1E))
                         .border(0.8.dp, Color(0x44FFFFFF), CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
@@ -695,7 +929,7 @@ private fun StackedPlaylistRow(
             }
         }
 
-        Spacer(modifier = Modifier.width(16.dp))
+        Spacer(modifier = Modifier.width(14.dp))
 
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(
@@ -708,17 +942,17 @@ private fun StackedPlaylistRow(
                 overflow = TextOverflow.Ellipsis
             )
             Text(
-                text = if (items.isEmpty()) "Private" else "Private • ${items.size} video${if (items.size == 1) "" else "s"}",
+                text = if (items.isEmpty()) "Empty playlist" else "${items.size} video${if (items.size == 1) "" else "s"}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MonochromeColors.Silver
             )
         }
 
         Icon(
-            imageVector = Icons.Rounded.MoreHoriz,
-            contentDescription = "Playlist options",
+            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+            contentDescription = "Open playlist",
             tint = MonochromeColors.Silver,
-            modifier = Modifier.size(22.dp)
+            modifier = Modifier.size(20.dp)
         )
     }
 }
@@ -734,13 +968,17 @@ private fun DownloadItemRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 5.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(Color(0xFF161618))
+            .border(0.8.dp, ProfileBorderColor, RoundedCornerShape(16.dp))
             .clickable(enabled = isReady, onClick = onPlay)
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
             modifier = Modifier
-                .width(136.dp)
+                .width(120.dp)
                 .aspectRatio(16f / 9f)
                 .clip(RoundedCornerShape(10.dp))
                 .background(MonochromeColors.Graphite),
@@ -799,8 +1037,8 @@ private fun DownloadItemRow(
                         .fillMaxWidth()
                         .height(3.dp)
                         .clip(RoundedCornerShape(50)),
-                    color = MonochromeColors.LiveAccent,
-                    trackColor = MonochromeColors.Smoke
+                    color = ProfilePrimaryPill,
+                    trackColor = Color(0xFF2C2C2E)
                 )
             }
         }
@@ -840,7 +1078,7 @@ private fun HistoryItemRow(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onPlay)
-            .padding(horizontal = 16.dp, vertical = 9.dp),
+            .padding(horizontal = 14.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
@@ -868,7 +1106,7 @@ private fun HistoryItemRow(
                         modifier = Modifier
                             .fillMaxHeight()
                             .fillMaxWidth(progress)
-                            .background(MonochromeColors.LiveAccent)
+                            .background(ProfilePrimaryPill)
                     )
                 }
             }
@@ -905,27 +1143,35 @@ private fun HistoryItemRow(
 
 @Composable
 private fun EmptyLibraryCard(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    icon: ImageVector,
     title: String,
     body: String
 ) {
-    FrostedGlassCard(modifier = Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(22.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = MonochromeColors.Silver,
-                modifier = Modifier.size(32.dp)
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(text = title, style = MaterialTheme.typography.titleMedium)
-            Spacer(modifier = Modifier.height(3.dp))
-            Text(text = body, style = MaterialTheme.typography.bodySmall)
-        }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(Color(0xFF161618))
+            .border(0.8.dp, ProfileBorderColor, RoundedCornerShape(18.dp))
+            .padding(22.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = MonochromeColors.Silver,
+            modifier = Modifier.size(30.dp)
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleMedium.copy(color = Color.White)
+        )
+        Spacer(modifier = Modifier.height(3.dp))
+        Text(
+            text = body,
+            style = MaterialTheme.typography.bodySmall,
+            color = MonochromeColors.Silver
+        )
     }
 }
