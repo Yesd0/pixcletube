@@ -75,12 +75,14 @@ import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
@@ -91,11 +93,11 @@ import coil3.compose.AsyncImage
 import com.glasstube.app.R
 import com.glasstube.app.data.extractor.AudioStreamOption
 import com.glasstube.app.data.extractor.ChannelAvatarCache
-import com.glasstube.app.data.extractor.HttpClientProvider
 import com.glasstube.app.data.extractor.VideoItem
 import com.glasstube.app.data.extractor.VideoStreamOption
 import com.glasstube.app.shorts.ShortItem
 import com.glasstube.app.shorts.ShortStreamSource
+import com.glasstube.app.shorts.ShortsMediaCache
 import com.glasstube.app.shorts.ShortsRepository
 import com.glasstube.app.ui.theme.FrostedGlassCard
 import com.glasstube.app.ui.theme.MonochromeColors
@@ -129,10 +131,18 @@ fun TvShortsScreen(
 
     val shortsPlayer = remember(context) {
         val fastLoadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(1500, 6000, 350, 700)
+            .setBufferDurationsMs(1500, 8000, 120, 350)
+            .setPrioritizeTimeOverSizeThresholds(true)
             .build()
-        ExoPlayer.Builder(context.applicationContext)
+        val renderersFactory = DefaultRenderersFactory(context.applicationContext)
+            .setEnableDecoderFallback(true)
+        val audioAttributes = AudioAttributes.Builder()
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .setUsage(C.USAGE_MEDIA)
+            .build()
+        ExoPlayer.Builder(context.applicationContext, renderersFactory)
             .setLoadControl(fastLoadControl)
+            .setAudioAttributes(audioAttributes, true)
             .build()
             .apply {
                 repeatMode = Player.REPEAT_MODE_ONE
@@ -197,8 +207,7 @@ fun TvShortsScreen(
         source: ShortStreamSource,
         resumeMs: Long = 0L
     ) {
-        val okFactory = OkHttpDataSource.Factory(HttpClientProvider.sharedClient)
-            .setUserAgent(source.userAgent)
+        val cacheFactory = ShortsMediaCache.createCacheDataSourceFactory(context, source.userAgent)
         val effectiveVideoUrl = source.selectedQuality?.url ?: source.videoUrl
         val effectiveAudioUrl = if (source.selectedQuality != null) {
             if (source.selectedQuality.isVideoOnly) source.selectedAudio?.url else null
@@ -207,15 +216,15 @@ fun TvShortsScreen(
         }
 
         val mediaSource = when {
-            source.isHls -> HlsMediaSource.Factory(okFactory)
+            source.isHls -> HlsMediaSource.Factory(cacheFactory)
                 .setAllowChunklessPreparation(true)
                 .createMediaSource(MediaItem.fromUri(effectiveVideoUrl))
             !effectiveAudioUrl.isNullOrBlank() -> MergingMediaSource(
                 true,
-                ProgressiveMediaSource.Factory(okFactory).createMediaSource(MediaItem.fromUri(effectiveVideoUrl)),
-                ProgressiveMediaSource.Factory(okFactory).createMediaSource(MediaItem.fromUri(effectiveAudioUrl))
+                ProgressiveMediaSource.Factory(cacheFactory).createMediaSource(MediaItem.fromUri(effectiveVideoUrl)),
+                ProgressiveMediaSource.Factory(cacheFactory).createMediaSource(MediaItem.fromUri(effectiveAudioUrl))
             )
-            else -> ProgressiveMediaSource.Factory(okFactory)
+            else -> ProgressiveMediaSource.Factory(cacheFactory)
                 .createMediaSource(MediaItem.fromUri(effectiveVideoUrl))
         }
 
@@ -310,7 +319,10 @@ fun TvShortsScreen(
                 scope.launch {
                     shortsRepository.resolveShortStream(up.videoId, preferredAudioCode)
                         .getOrNull()
-                        ?.let { resolvedCache[up.videoId] = it }
+                        ?.let { src ->
+                            resolvedCache[up.videoId] = src
+                            ShortsMediaCache.prefetchStream(context, src)
+                        }
                 }
             }
         }

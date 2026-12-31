@@ -47,6 +47,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.schabi.newpipe.extractor.Page
 import java.util.UUID
 
@@ -403,8 +404,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val searches = database.searchHistoryDao().observeRecent().firstOrNull().orEmpty()
 
                 val personalizedIds = if (reset && youtubeWebRepository.hasValidAuthCookies()) {
-                    runCatching { youtubeWebRepository.fetchPersonalizedHomeShortIds() }
-                        .getOrDefault(emptyList())
+                    withTimeoutOrNull(3_000L) {
+                        runCatching { youtubeWebRepository.fetchPersonalizedHomeShortIds() }
+                            .getOrDefault(emptyList())
+                    }.orEmpty()
                 } else {
                     emptyList()
                 }

@@ -277,7 +277,7 @@ fun NotchedVideoThumbnail(
 }
 
 /**
- * Brand wordmark matching the concept header: solid red rounded rectangle play badge + crisp white condensed wordmark.
+ * Monochrome brand wordmark: crisp white rounded rectangle play badge + dark play triangle + white wordmark.
  */
 @Composable
 fun PixcleTubeBrandLogo(
@@ -295,7 +295,7 @@ fun PixcleTubeBrandLogo(
                 .width(iconSize * 1.32f)
                 .height(iconSize * 0.92f)
                 .clip(RoundedCornerShape(iconSize * 0.28f))
-                .background(MonochromeColors.LiveAccent),
+                .background(Color.White),
             contentAlignment = Alignment.Center
         ) {
             Canvas(modifier = Modifier.size(iconSize * 0.48f)) {
@@ -307,7 +307,7 @@ fun PixcleTubeBrandLogo(
                     lineTo(w * 0.20f, h * 0.90f)
                     close()
                 }
-                drawPath(p, color = Color.White, style = Fill)
+                drawPath(p, color = Color(0xFF111113), style = Fill)
             }
         }
         if (showText) {

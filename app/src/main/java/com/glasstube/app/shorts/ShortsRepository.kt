@@ -12,13 +12,18 @@ import com.glasstube.app.data.extractor.HttpClientProvider
 import com.glasstube.app.data.extractor.OkHttpDownloader
 import com.glasstube.app.data.extractor.VideoStreamOption
 import com.glasstube.app.data.extractor.YoutubeRepository
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -78,6 +83,8 @@ class ShortsRepository(
     private val seenPrefs = appContext.getSharedPreferences(PREFS_SEEN_SHORTS, Context.MODE_PRIVATE)
     private val client = HttpClientProvider.sharedClient
     private val streamCache = ConcurrentHashMap<String, ShortStreamSource>()
+    private val inFlightResolutions = ConcurrentHashMap<String, CompletableDeferred<Result<ShortStreamSource>>>()
+    private val resolverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile
     private var regionCode: String = "US"
 
@@ -123,46 +130,6 @@ class ShortsRepository(
         val blockedIds = excludeIds + seenIds
         val collected = mutableListOf<ShortItem>()
 
-        // 1. Signed-in YouTube personalized /shorts & home Shorts shelf IDs
-        val candidatePersonalized = personalizedIds
-            .asSequence()
-            .filter { it.length == 11 && it !in blockedIds }
-            .distinct()
-            .take(8)
-            .toList()
-        if (page == null && candidatePersonalized.isNotEmpty()) {
-            coroutineScope {
-                val gate = Semaphore(4)
-                candidatePersonalized.map { vid ->
-                    async(Dispatchers.IO) {
-                        gate.withPermit { resolvePersonalizedShortCard(vid) }
-                    }
-                }.awaitAll().filterNotNull()
-            }.let { collected += it }
-        }
-
-        // 2. Subscribed & recently watched creators' ChannelTabs.SHORTS (prioritized over generic seeds)
-        val channelPool = if (preferredChannels.isNotEmpty()) {
-            preferredChannels.distinct()
-        } else {
-            SHORTS_SEED_CHANNELS
-        }
-        val channelSliceCount = if (preferredChannels.isNotEmpty()) 3 else 2
-        if (page == null && channelPool.isNotEmpty()) {
-            val pickedChannels = (0 until minOf(channelSliceCount, channelPool.size)).map { offset ->
-                channelPool[(queryIndex * channelSliceCount + offset) % channelPool.size]
-            }
-            coroutineScope {
-                val gate = Semaphore(3)
-                pickedChannels.map { channelUrl ->
-                    async(Dispatchers.IO) {
-                        gate.withPermit { fetchChannelShortsTab(channelUrl) }
-                    }
-                }.awaitAll().flatten()
-            }.let { collected += it }
-        }
-
-        // 3. Search queries tailored from user search history / interests first, generic only when needed
         val personalizedQueries = preferredTopics
             .asSequence()
             .map { it.trim() }
@@ -176,49 +143,112 @@ class ShortsRepository(
             SHORTS_TOPICS
         }
 
-        var workingIdx = queryIndex
-        var nextPage: Page? = page
-        var searchAttempts = 0
-
-        // Try up to 2 queries if everything in a query was already seen
-        while (searchAttempts < 2) {
-            val safeIdx = workingIdx % activeQueryPool.size
-            val topic = activeQueryPool[safeIdx]
-            val handler = service.searchQHFactory.fromQuery(topic, emptyList(), "")
-
-            val searchItems = runCatching {
-                if (nextPage == null) {
-                    val info = SearchInfo.getInfo(service, handler)
-                    nextPage = info.nextPage
-                    info.relatedItems.orEmpty()
+        // Run personalized IDs, channel Shorts tabs, and search queries concurrently for fast initial load
+        val (personalizedItems, channelItems, searchBatch) = coroutineScope {
+            val personalizedDeferred = async(Dispatchers.IO) {
+                val candidatePersonalized = personalizedIds
+                    .asSequence()
+                    .filter { it.length == 11 && it !in blockedIds }
+                    .distinct()
+                    .take(8)
+                    .toList()
+                if (page != null || candidatePersonalized.isEmpty()) {
+                    emptyList()
                 } else {
-                    val more = SearchInfo.getMoreItems(service, handler, nextPage)
-                    nextPage = more.nextPage
-                    more.items.orEmpty()
+                    withTimeoutOrNull(4_000L) {
+                        coroutineScope {
+                            val gate = Semaphore(4)
+                            candidatePersonalized.map { vid ->
+                                async(Dispatchers.IO) {
+                                    gate.withPermit { resolvePersonalizedShortCard(vid) }
+                                }
+                            }.awaitAll().filterNotNull()
+                        }
+                    }.orEmpty()
                 }
-            }.getOrDefault(emptyList())
-
-            val streamResults = searchItems.filterIsInstance<StreamInfoItem>()
-            val strictShorts = streamResults.filter { item ->
-                val rawUrl = item.url.orEmpty()
-                item.isShortFormContent || rawUrl.contains("/shorts/") || item.duration in 1L..95L
-            }
-            val chosenResults = if (strictShorts.isNotEmpty()) {
-                strictShorts
-            } else {
-                streamResults.filter { it.duration in 1L..180L || it.duration <= 0L }.take(12)
             }
 
-            chosenResults.forEach { item ->
-                mapStreamItemToShort(item, fallbackAvatar = "")?.let { collected += it }
+            val channelDeferred = async(Dispatchers.IO) {
+                val channelPool = if (preferredChannels.isNotEmpty()) {
+                    preferredChannels.distinct()
+                } else {
+                    SHORTS_SEED_CHANNELS
+                }
+                val channelSliceCount = 2
+                if (page != null || channelPool.isEmpty()) {
+                    emptyList()
+                } else {
+                    val pickedChannels = (0 until minOf(channelSliceCount, channelPool.size)).map { offset ->
+                        channelPool[(queryIndex * channelSliceCount + offset) % channelPool.size]
+                    }
+                    withTimeoutOrNull(4_500L) {
+                        coroutineScope {
+                            val gate = Semaphore(2)
+                            pickedChannels.map { channelUrl ->
+                                async(Dispatchers.IO) {
+                                    gate.withPermit { fetchChannelShortsTab(channelUrl) }
+                                }
+                            }.awaitAll().flatten()
+                        }
+                    }.orEmpty()
+                }
             }
 
-            val unseenCount = collected.count { it.videoId !in blockedIds }
-            if (unseenCount >= 5) break
-            workingIdx += 1
-            nextPage = null
-            searchAttempts++
+            val searchDeferred = async(Dispatchers.IO) {
+                var wIdx = queryIndex
+                var nPage: Page? = page
+                var attempts = 0
+                val searchCollected = mutableListOf<ShortItem>()
+
+                while (attempts < 2) {
+                    val safeIdx = wIdx % activeQueryPool.size
+                    val topic = activeQueryPool[safeIdx]
+                    val handler = service.searchQHFactory.fromQuery(topic, emptyList(), "")
+
+                    val searchItems = runCatching {
+                        if (nPage == null) {
+                            val info = SearchInfo.getInfo(service, handler)
+                            nPage = info.nextPage
+                            info.relatedItems.orEmpty()
+                        } else {
+                            val more = SearchInfo.getMoreItems(service, handler, nPage)
+                            nPage = more.nextPage
+                            more.items.orEmpty()
+                        }
+                    }.getOrDefault(emptyList())
+
+                    val streamResults = searchItems.filterIsInstance<StreamInfoItem>()
+                    val strictShorts = streamResults.filter { item ->
+                        val rawUrl = item.url.orEmpty()
+                        item.isShortFormContent || rawUrl.contains("/shorts/") || item.duration in 1L..95L
+                    }
+                    val chosenResults = if (strictShorts.isNotEmpty()) {
+                        strictShorts
+                    } else {
+                        streamResults.filter { it.duration in 1L..180L || it.duration <= 0L }.take(12)
+                    }
+
+                    chosenResults.forEach { item ->
+                        mapStreamItemToShort(item, fallbackAvatar = "")?.let { searchCollected += it }
+                    }
+
+                    val unseenCount = searchCollected.count { it.videoId !in blockedIds }
+                    if (unseenCount >= 5) break
+                    wIdx += 1
+                    nPage = null
+                    attempts++
+                }
+                Triple(searchCollected, wIdx, nPage)
+            }
+
+            Triple(personalizedDeferred.await(), channelDeferred.await(), searchDeferred.await())
         }
+
+        collected += personalizedItems
+        collected += channelItems
+        collected += searchBatch.first
+        val workingIdx = searchBatch.second
+        val nextPage = searchBatch.third
 
         if (collected.isEmpty()) {
             runCatching { fetchHtmlShortsSeed() }
@@ -345,37 +375,31 @@ class ShortsRepository(
     suspend fun resolveShortStream(
         videoId: String,
         preferredAudioCode: String = "default"
-    ): Result<ShortStreamSource> =
-        withContext(Dispatchers.IO) {
-            streamCache[videoId]?.let { cached ->
-                return@withContext Result.success(applyPreferredAudio(cached, preferredAudioCode))
-            }
-
-            // Primary: Proven NewPipe StreamInfo on canonical /watch?v= URL
-            runCatching { resolveViaNewPipeWatch(videoId) }
-                .onSuccess { resolved ->
-                    streamCache[videoId] = resolved
-                    return@withContext Result.success(applyPreferredAudio(resolved, preferredAudioCode))
-                }
-
-            // Fallback 1: ANDROID_VR Innertube client (with full quality + audioTrack extraction)
-            runCatching { resolveViaInnertubeVr(videoId) }
-                .getOrNull()
-                ?.let { resolved ->
-                    streamCache[videoId] = resolved
-                    return@withContext Result.success(applyPreferredAudio(resolved, preferredAudioCode))
-                }
-
-            // Fallback 2: IOS Innertube client (with full quality + audioTrack extraction)
-            runCatching { resolveViaInnertubeIos(videoId) }
-                .getOrNull()
-                ?.let { resolved ->
-                    streamCache[videoId] = resolved
-                    return@withContext Result.success(applyPreferredAudio(resolved, preferredAudioCode))
-                }
-
-            Result.failure(IllegalStateException("Could not load stream for Short $videoId"))
+    ): Result<ShortStreamSource> {
+        streamCache[videoId]?.let { cached ->
+            return Result.success(applyPreferredAudio(cached, preferredAudioCode))
         }
+
+        val deferred = inFlightResolutions.computeIfAbsent(videoId) {
+            val d = CompletableDeferred<Result<ShortStreamSource>>()
+            resolverScope.launch {
+                val resolvedResult = runCatching {
+                    // Fast path 1: ANDROID_VR Innertube JSON (~150-350ms, no HTML scrape or JS decipher)
+                    runCatching { resolveViaInnertubeVr(videoId) }.getOrNull()?.let { return@runCatching it }
+                    // Fast path 2: IOS Innertube JSON (~150-350ms fallback)
+                    runCatching { resolveViaInnertubeIos(videoId) }.getOrNull()?.let { return@runCatching it }
+                    // Slow reliable fallback: NewPipe HTML/JS extraction only if both Innertube clients fail
+                    resolveViaNewPipeWatch(videoId)
+                }
+                resolvedResult.onSuccess { streamCache[videoId] = it }
+                d.complete(resolvedResult)
+                inFlightResolutions.remove(videoId, d)
+            }
+            d
+        }
+
+        return deferred.await().map { applyPreferredAudio(it, preferredAudioCode) }
+    }
 
     fun applyPreferredAudio(
         source: ShortStreamSource,
@@ -501,7 +525,7 @@ class ShortsRepository(
                 )
             }
             .sortedWith(
-                compareByDescending<VideoStreamOption> { CodecSupportHelper.codecPriority(it.codec) >= 200 }
+                compareByDescending<VideoStreamOption> { CodecSupportHelper.codecPriority(it.codec) >= 3 }
                     .thenByDescending { it.height in 1..1080 }
                     .thenByDescending { it.height }
                     .thenByDescending { if (audioOptions.size > 1) it.isVideoOnly else !it.isVideoOnly }
@@ -751,7 +775,7 @@ class ShortsRepository(
 
         val videoOptions = videoRaw
             .sortedWith(
-                compareByDescending<VideoStreamOption> { CodecSupportHelper.codecPriority(it.codec) >= 200 }
+                compareByDescending<VideoStreamOption> { CodecSupportHelper.codecPriority(it.codec) >= 3 }
                     .thenByDescending { it.height in 1..1080 }
                     .thenByDescending { it.height }
                     .thenByDescending { if (audioOptions.size > 1) it.isVideoOnly else !it.isVideoOnly }
