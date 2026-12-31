@@ -109,6 +109,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -1020,19 +1021,16 @@ private enum class DockIconType {
 }
 
 private val DockWidthSpringEasing = CubicBezierEasing(0.30f, 1.25f, 0.50f, 1f)
+private val DockGradientTopColor = Color(0xFF1C1C1E)
 private val DockGradient = Brush.verticalGradient(
-    colors = listOf(Color(0xFF1C1C1E), Color(0xFF111113))
+    colors = listOf(DockGradientTopColor, Color(0xFF111113))
 )
 private val DockTopBorderColor = Color(0xFF2C2C2E)
 private val DockInactiveColor = Color(0xFF77777D)
 private val DockActiveBackground = Color(0xFFF5F5F7)
 private val DockActiveForeground = Color(0xFF000000)
-private val DockShape = RoundedCornerShape(
-    topStart = 28.dp,
-    topEnd = 28.dp,
-    bottomStart = 0.dp,
-    bottomEnd = 0.dp
-)
+private val DockFlareRadius = 28.dp
+private const val DockSmoothCornerK = 0.62f
 
 @Composable
 private fun rememberReduceMotion(): Boolean {
@@ -1086,174 +1084,222 @@ private fun MonochromeBottomDock(
         modifier = modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // Optional compact monochrome background-video mini-tab perched above the dock (tap or swipe up)
-        AnimatedVisibility(
-            visible = hasMiniPlayer,
-            enter = if (reduceMotion) fadeIn(snap()) else slideInVertically { it / 2 } + fadeIn(tween(200)),
-            exit = if (reduceMotion) fadeOut(snap()) else slideOutVertically { it / 2 } + fadeOut(tween(150)),
-            modifier = Modifier.widthIn(max = 480.dp)
+        // Outward-flared smooth 28.dp concave ears framing the feed + optional centered mini-tab
+        Box(
+            modifier = Modifier
+                .widthIn(max = 480.dp)
+                .fillMaxWidth(),
+            contentAlignment = Alignment.BottomCenter
         ) {
-            Box(
+            Canvas(
                 modifier = Modifier
-                    .fillMaxWidth(0.68f)
-                    .height(42.dp)
-                    .graphicsLayer { translationY = dragOffsetY.coerceIn(-48f, 0f) }
-                    .clip(miniTabShape)
-                    .background(Color(0xFF1C1C1E))
-                    .drawWithContent {
-                        drawContent()
-                        val strokePx = 1.dp.toPx()
-                        val half = strokePx / 2f
-                        val r = 16.dp.toPx().coerceAtMost(minOf(size.width / 2f, size.height))
-                        val borderPath = Path().apply {
-                            moveTo(half, size.height)
-                            lineTo(half, r)
-                            quadraticTo(half, half, r, half)
-                            lineTo(size.width - r, half)
-                            quadraticTo(size.width - half, half, size.width - half, r)
-                            lineTo(size.width - half, size.height)
-                        }
-                        drawPath(borderPath, color = DockTopBorderColor, style = Stroke(width = strokePx))
-                    }
-                    .pointerInput(Unit) {
-                        var totalDrag = 0f
-                        detectVerticalDragGestures(
-                            onDragStart = {
-                                totalDrag = 0f
-                                dragOffsetY = 0f
-                            },
-                            onVerticalDrag = { change, dragAmount ->
-                                totalDrag += dragAmount
-                                if (dragAmount < 0f || dragOffsetY < 0f) {
-                                    dragOffsetY = (dragOffsetY + dragAmount * 0.7f).coerceIn(-48f, 0f)
-                                    change.consume()
-                                }
-                            },
-                            onDragEnd = {
-                                val shouldExpand = totalDrag < -36f
-                                dragOffsetY = 0f
-                                totalDrag = 0f
-                                if (shouldExpand) onExpandPlayer()
-                            },
-                            onDragCancel = {
-                                dragOffsetY = 0f
-                                totalDrag = 0f
-                            }
-                        )
-                    }
-                    .semantics {
-                        role = Role.Button
-                        contentDescription = "Expand playing video: ${playerState.displayTitle}"
-                    }
-                    .clickable(enabled = hasMiniPlayer, onClick = onExpandPlayer)
+                    .fillMaxWidth()
+                    .height(DockFlareRadius)
+            ) {
+                val w = size.width
+                val h = size.height
+                val r = h.coerceAtMost(w * 0.45f)
+                val k = DockSmoothCornerK
+                val strokePx = 1.dp.toPx()
+                val half = strokePx / 2f
+
+                // Left outward ear (#1C1C1E matching dock gradient top edge seamlessly)
+                val leftEar = Path().apply {
+                    moveTo(0f, h)
+                    lineTo(0f, 0f)
+                    cubicTo(0f, h - r * (1f - k), r * (1f - k), h, r, h)
+                    close()
+                }
+                drawPath(leftEar, color = DockGradientTopColor, style = Fill)
+
+                // Right outward ear
+                val rightEar = Path().apply {
+                    moveTo(w, h)
+                    lineTo(w - r, h)
+                    cubicTo(w - r * (1f - k), h, w, h - r * (1f - k), w, 0f)
+                    close()
+                }
+                drawPath(rightEar, color = DockGradientTopColor, style = Fill)
+
+                // Continuous 1.dp #2C2C2E curved top border sweeping smoothly out into screen edges
+                val topBorderPath = Path().apply {
+                    moveTo(half, 0f)
+                    cubicTo(half, h - r * (1f - k) - half, r * (1f - k) + half, h - half, r, h - half)
+                    lineTo(w - r, h - half)
+                    cubicTo(w - r * (1f - k) - half, h - half, w - half, h - r * (1f - k) - half, w - half, 0f)
+                }
+                drawPath(topBorderPath, color = DockTopBorderColor, style = Stroke(width = strokePx))
+            }
+
+            // Optional compact monochrome background-video mini-tab perched cleanly on center
+            AnimatedVisibility(
+                visible = hasMiniPlayer,
+                enter = if (reduceMotion) fadeIn(snap()) else slideInVertically { it / 2 } + fadeIn(tween(200)),
+                exit = if (reduceMotion) fadeOut(snap()) else slideOutVertically { it / 2 } + fadeOut(tween(150))
             ) {
                 Box(
                     modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = 4.dp)
-                        .width(24.dp)
-                        .height(2.5.dp)
-                        .clip(RoundedCornerShape(50))
-                        .background(DockInactiveColor)
-                )
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(start = 10.dp, end = 8.dp, top = 7.dp, bottom = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        .fillMaxWidth(0.68f)
+                        .height(42.dp)
+                        .graphicsLayer { translationY = dragOffsetY.coerceIn(-48f, 0f) }
+                        .clip(miniTabShape)
+                        .background(DockGradientTopColor)
+                        .drawWithContent {
+                            drawContent()
+                            val strokePx = 1.dp.toPx()
+                            val half = strokePx / 2f
+                            val r = 16.dp.toPx().coerceAtMost(minOf(size.width / 2f, size.height))
+                            val k = DockSmoothCornerK
+                            val borderPath = Path().apply {
+                                moveTo(half, size.height)
+                                lineTo(half, r)
+                                cubicTo(half, r * (1f - k) + half, r * (1f - k) + half, half, r, half)
+                                lineTo(size.width - r, half)
+                                cubicTo(size.width - r * (1f - k) - half, half, size.width - half, r * (1f - k) + half, size.width - half, r)
+                                lineTo(size.width - half, size.height)
+                            }
+                            drawPath(borderPath, color = DockTopBorderColor, style = Stroke(width = strokePx))
+                        }
+                        .pointerInput(Unit) {
+                            var totalDrag = 0f
+                            detectVerticalDragGestures(
+                                onDragStart = {
+                                    totalDrag = 0f
+                                    dragOffsetY = 0f
+                                },
+                                onVerticalDrag = { change, dragAmount ->
+                                    totalDrag += dragAmount
+                                    if (dragAmount < 0f || dragOffsetY < 0f) {
+                                        dragOffsetY = (dragOffsetY + dragAmount * 0.7f).coerceIn(-48f, 0f)
+                                        change.consume()
+                                    }
+                                },
+                                onDragEnd = {
+                                    val shouldExpand = totalDrag < -36f
+                                    dragOffsetY = 0f
+                                    totalDrag = 0f
+                                    if (shouldExpand) onExpandPlayer()
+                                },
+                                onDragCancel = {
+                                    dragOffsetY = 0f
+                                    totalDrag = 0f
+                                }
+                            )
+                        }
+                        .semantics {
+                            role = Role.Button
+                            contentDescription = "Expand playing video: ${playerState.displayTitle}"
+                        }
+                        .clickable(enabled = hasMiniPlayer, onClick = onExpandPlayer)
                 ) {
                     Box(
                         modifier = Modifier
-                            .width(30.dp)
-                            .aspectRatio(16f / 9f)
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(Color(0xFF111113)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        val thumb = playerState.displayThumbnail.ifBlank { playerState.displayChannelAvatar }
-                        if (thumb.isNotBlank()) {
-                            AsyncImage(
-                                model = thumb,
-                                contentDescription = playerState.displayTitle,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.PlayArrow,
-                                contentDescription = null,
-                                tint = DockActiveBackground,
-                                modifier = Modifier.size(12.dp)
-                            )
-                        }
-                    }
-
-                    Text(
-                        text = if (playerState.isLoadingStream) "Loading..." else playerState.displayTitle,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            color = DockActiveBackground,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold
-                        ),
-                        modifier = Modifier.weight(1f)
+                            .align(Alignment.TopCenter)
+                            .padding(top = 4.dp)
+                            .width(24.dp)
+                            .height(2.5.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(DockInactiveColor)
                     )
 
-                    if (playerState.isBuffering || playerState.isLoadingStream) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(14.dp),
-                            strokeWidth = 1.6.dp,
-                            color = DockActiveBackground
-                        )
-                    } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(start = 10.dp, end = 8.dp, top = 7.dp, bottom = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         Box(
                             modifier = Modifier
-                                .size(24.dp)
+                                .width(30.dp)
+                                .aspectRatio(16f / 9f)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(Color(0xFF111113)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            val thumb = playerState.displayThumbnail.ifBlank { playerState.displayChannelAvatar }
+                            if (thumb.isNotBlank()) {
+                                AsyncImage(
+                                    model = thumb,
+                                    contentDescription = playerState.displayTitle,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.PlayArrow,
+                                    contentDescription = null,
+                                    tint = DockActiveBackground,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                            }
+                        }
+
+                        Text(
+                            text = if (playerState.isLoadingStream) "Loading..." else playerState.displayTitle,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                color = DockActiveBackground,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            ),
+                            modifier = Modifier.weight(1f)
+                        )
+
+                        if (playerState.isBuffering || playerState.isLoadingStream) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 1.6.dp,
+                                color = DockActiveBackground
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .size(24.dp)
+                                    .clip(CircleShape)
+                                    .clickable(onClick = onTogglePlayPause),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (playerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                    contentDescription = if (playerState.isPlaying) "Pause" else "Play",
+                                    tint = DockActiveBackground,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                            }
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .size(22.dp)
                                 .clip(CircleShape)
-                                .clickable(onClick = onTogglePlayPause),
+                                .clickable(onClick = onClosePlayer),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = if (playerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                contentDescription = if (playerState.isPlaying) "Pause" else "Play",
-                                tint = DockActiveBackground,
-                                modifier = Modifier.size(17.dp)
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Close video",
+                                tint = DockInactiveColor,
+                                modifier = Modifier.size(14.dp)
                             )
                         }
                     }
 
                     Box(
                         modifier = Modifier
-                            .size(22.dp)
-                            .clip(CircleShape)
-                            .clickable(onClick = onClosePlayer),
-                        contentAlignment = Alignment.Center
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .height(2.dp)
+                            .background(DockTopBorderColor)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Close video",
-                            tint = DockInactiveColor,
-                            modifier = Modifier.size(14.dp)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .fillMaxWidth(progress)
+                                .background(DockActiveBackground)
                         )
                     }
-                }
-
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .height(2.dp)
-                        .background(DockTopBorderColor)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .fillMaxWidth(progress)
-                            .background(DockActiveBackground)
-                    )
                 }
             }
         }
@@ -1263,25 +1309,7 @@ private fun MonochromeBottomDock(
             modifier = Modifier
                 .widthIn(max = 480.dp)
                 .fillMaxWidth()
-                .clip(DockShape)
                 .background(DockGradient)
-                .drawWithContent {
-                    drawContent()
-                    val strokePx = 1.dp.toPx()
-                    val half = strokePx / 2f
-                    val r = 28.dp.toPx().coerceAtMost(minOf(size.width / 2f, size.height))
-                    val topBorderPath = Path().apply {
-                        moveTo(half, r)
-                        quadraticTo(half, half, r, half)
-                        lineTo(size.width - r, half)
-                        quadraticTo(size.width - half, half, size.width - half, r)
-                    }
-                    drawPath(
-                        path = topBorderPath,
-                        color = DockTopBorderColor,
-                        style = Stroke(width = strokePx)
-                    )
-                }
                 .navigationBarsPadding()
                 .padding(start = 12.dp, top = 10.dp, end = 12.dp, bottom = 10.dp)
         ) {

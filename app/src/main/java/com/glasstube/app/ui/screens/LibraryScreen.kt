@@ -645,7 +645,7 @@ private fun StackedPlaylistRow(
                     .align(Alignment.TopCenter)
                     .width(114.dp)
                     .height(14.dp)
-                    .clip(RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp))
+                    .clip(RoundedCornerShape(topStart = 10.dp, topEnd = 10.dp))
                     .background(Color(0xFF474747))
             )
             // Front rounded cover thumbnail

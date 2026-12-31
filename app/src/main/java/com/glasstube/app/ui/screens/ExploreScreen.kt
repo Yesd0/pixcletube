@@ -7,6 +7,7 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -50,10 +51,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
@@ -86,17 +88,14 @@ import dev.chrisbanes.haze.HazeState
 private val TopBarGradient = Brush.verticalGradient(
     colors = listOf(Color(0xFF1C1C1E), Color(0xFF111113))
 )
+private val TopBarBottomFillColor = Color(0xFF111113)
 private val TopBarBottomBorderColor = Color(0xFF2C2C2E)
 private val TopBarChipActiveBg = Color(0xFFF5F5F7)
 private val TopBarChipActiveText = Color(0xFF000000)
 private val TopBarChipInactiveBg = Color(0xFF262628)
 private val TopBarChipInactiveText = Color(0xFFFFFFFF)
-private val TopBarShape = RoundedCornerShape(
-    topStart = 0.dp,
-    topEnd = 0.dp,
-    bottomStart = 28.dp,
-    bottomEnd = 28.dp
-)
+private val TopBarFlareRadius = 28.dp
+private const val SmoothCornerK = 0.62f
 private val TopBarChipSpringEasing = CubicBezierEasing(0.30f, 1.25f, 0.50f, 1f)
 
 @Composable
@@ -399,7 +398,7 @@ fun HomeScreen(
             }
         }
 
-        // Permanently pinned curved monochrome top bar (never hides, scrolls away, or collapses)
+        // Permanently pinned curved monochrome top bar (outward-flared smooth 28.dp ears framing the feed)
         PinnedHomeTopBar(
             topInsetPadding = topContentPadding,
             activeFilterKey = state.activeFilterKey,
@@ -409,14 +408,14 @@ fun HomeScreen(
             onOpenSearch = onOpenSearch,
             onOpenSettings = onOpenSettings,
             onSelectFilter = onSelectFilter,
+            onBodyHeightChanged = { hPx ->
+                if (hPx > 0 && hPx != topBarHeightPx) {
+                    topBarHeightPx = hPx
+                }
+            },
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
-                .onSizeChanged { size ->
-                    if (size.height > 0 && size.height != topBarHeightPx) {
-                        topBarHeightPx = size.height
-                    }
-                }
         )
     }
 }
@@ -431,6 +430,7 @@ private fun PinnedHomeTopBar(
     onOpenSearch: () -> Unit,
     onOpenSettings: () -> Unit,
     onSelectFilter: (String) -> Unit,
+    onBodyHeightChanged: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val chipsListState = rememberLazyListState()
@@ -453,100 +453,127 @@ private fun PinnedHomeTopBar(
         }
     }
 
-    Column(
-        modifier = modifier
-            .clip(TopBarShape)
-            .background(TopBarGradient)
-            .drawWithContent {
-                drawContent()
-                val strokePx = 1.dp.toPx()
-                val half = strokePx / 2f
-                val r = 28.dp.toPx().coerceAtMost(minOf(size.width / 2f, size.height))
-                val bottomBorderPath = Path().apply {
-                    moveTo(half, size.height - r)
-                    quadraticTo(half, size.height - half, r, size.height - half)
-                    lineTo(size.width - r, size.height - half)
-                    quadraticTo(size.width - half, size.height - half, size.width - half, size.height - r)
-                }
-                drawPath(
-                    path = bottomBorderPath,
-                    color = TopBarBottomBorderColor,
-                    style = Stroke(width = strokePx)
-                )
-            }
-            .padding(top = topInsetPadding, bottom = 12.dp)
-    ) {
-        // Header Row: Logo (left) | Search + Settings box (right)
-        Row(
+    Column(modifier = modifier) {
+        // Solid pinned bar body (measures exact top content padding for LazyColumn)
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+                .background(TopBarGradient)
+                .onSizeChanged { onBodyHeightChanged(it.height) }
+                .padding(top = topInsetPadding, bottom = 12.dp)
         ) {
-            PixcleTubeBrandLogo(
-                iconSize = 24.dp,
+            // Header Row: Logo (left) | Search + Settings box (right)
+            Row(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable(onClick = onRefresh)
-                    .padding(horizontal = 2.dp, vertical = 4.dp)
-            )
-
-            GlassActionBox(
-                hazeState = hazeState,
-                shape = RoundedCornerShape(14.dp)
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier.height(40.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                PixcleTubeBrandLogo(
+                    iconSize = 24.dp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onRefresh)
+                        .padding(horizontal = 2.dp, vertical = 4.dp)
+                )
+
+                GlassActionBox(
+                    hazeState = hazeState,
+                    shape = RoundedCornerShape(14.dp)
                 ) {
-                    IconButton(onClick = onOpenSearch, modifier = Modifier.size(42.dp)) {
-                        Icon(
-                            imageVector = Icons.Rounded.Search,
-                            contentDescription = "Search",
-                            tint = MonochromeColors.PureLight,
-                            modifier = Modifier.size(21.dp)
+                    Row(
+                        modifier = Modifier.height(40.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(onClick = onOpenSearch, modifier = Modifier.size(42.dp)) {
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = "Search",
+                                tint = MonochromeColors.PureLight,
+                                modifier = Modifier.size(21.dp)
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .width(0.8.dp)
+                                .height(18.dp)
+                                .background(Color(0x28FFFFFF))
                         )
+                        IconButton(onClick = onOpenSettings, modifier = Modifier.size(42.dp)) {
+                            Icon(
+                                imageVector = Icons.Outlined.Settings,
+                                contentDescription = "Settings",
+                                tint = MonochromeColors.PureLight,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
-                    Box(
-                        modifier = Modifier
-                            .width(0.8.dp)
-                            .height(18.dp)
-                            .background(Color(0x28FFFFFF))
+                }
+            }
+
+            // Scrollable Category Chips Row (smooth width spring + color fade + auto-scroll selected into view)
+            LazyRow(
+                state = chipsListState,
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                itemsIndexed(
+                    items = HomeFilterOptions,
+                    key = { _, option -> "top_chip_${option.key}" }
+                ) { _, option ->
+                    val isSelected = activeFilterKey == option.key
+                    val label = if (option.key == "for_you") "All" else option.label
+                    TopBarCategoryChip(
+                        label = label,
+                        selected = isSelected,
+                        reduceMotion = reduceMotion,
+                        onClick = { onSelectFilter(option.key) }
                     )
-                    IconButton(onClick = onOpenSettings, modifier = Modifier.size(42.dp)) {
-                        Icon(
-                            imageVector = Icons.Outlined.Settings,
-                            contentDescription = "Settings",
-                            tint = MonochromeColors.PureLight,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
                 }
             }
         }
 
-        // Scrollable Category Chips Row (smooth width spring + color fade + auto-scroll selected into view)
-        LazyRow(
-            state = chipsListState,
-            modifier = Modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
+        // Smooth outward-flared 28.dp concave ears framing the scrolling feed (non-clickable pass-through)
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(TopBarFlareRadius)
         ) {
-            itemsIndexed(
-                items = HomeFilterOptions,
-                key = { _, option -> "top_chip_${option.key}" }
-            ) { _, option ->
-                val isSelected = activeFilterKey == option.key
-                val label = if (option.key == "for_you") "All" else option.label
-                TopBarCategoryChip(
-                    label = label,
-                    selected = isSelected,
-                    reduceMotion = reduceMotion,
-                    onClick = { onSelectFilter(option.key) }
-                )
+            val w = size.width
+            val r = size.height.coerceAtMost(w * 0.45f)
+            val k = SmoothCornerK
+            val strokePx = 1.dp.toPx()
+            val half = strokePx / 2f
+
+            // Left outward ear (#111113 matching gradient bottom edge seamlessly)
+            val leftEar = Path().apply {
+                moveTo(0f, 0f)
+                lineTo(r, 0f)
+                cubicTo(r * (1f - k), 0f, 0f, r * (1f - k), 0f, r)
+                close()
             }
+            drawPath(leftEar, color = TopBarBottomFillColor, style = Fill)
+
+            // Right outward ear
+            val rightEar = Path().apply {
+                moveTo(w, 0f)
+                lineTo(w - r, 0f)
+                cubicTo(w - r * (1f - k), 0f, w, r * (1f - k), w, r)
+                close()
+            }
+            drawPath(rightEar, color = TopBarBottomFillColor, style = Fill)
+
+            // Continuous 1.dp #2C2C2E curved bottom border following the outward arch
+            val borderPath = Path().apply {
+                moveTo(half, r)
+                cubicTo(half, r * (1f - k) + half, r * (1f - k) + half, half, r, half)
+                lineTo(w - r, half)
+                cubicTo(w - r * (1f - k) - half, half, w - half, r * (1f - k) + half, w - half, r)
+            }
+            drawPath(borderPath, color = TopBarBottomBorderColor, style = Stroke(width = strokePx))
         }
     }
 }
