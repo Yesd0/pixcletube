@@ -722,7 +722,7 @@ class YoutubeRepository(
 
             val heatmapSectionIdx = html.indexOf("MARKER_TYPE_HEATMAP").takeIf { it >= 0 }
                 ?: html.indexOf("\"heatMarkers\"").takeIf { it >= 0 }
-            if (heatmapSectionIdx >= 0) {
+            if (heatmapSectionIdx != null) {
                 val endIdx = (heatmapSectionIdx + 60_000).coerceAtMost(html.length)
                 val slice = html.substring(heatmapSectionIdx, endIdx)
                 entityRegex.findAll(slice).take(220).forEach { m ->
